@@ -213,10 +213,12 @@
     peekCard = box; peekName = name;
     // The card still names an old-style ".../master/<id>_240p.m3u8", which the
     // site's own player no longer asks for: it opens "<id>_auto.m3u8" and takes
-    // the variants (now on media-hls.../b-hls-NN/) from there. Ask the same
-    // way, at the smallest size; the card's own link is the fallback.
+    // the variants (now on media-hls.../b-hls-NN/) from there. Ask exactly as
+    // StreaMonitor does — the bare _auto master, no low-latency flag, so the
+    // variants are the plain playlists our hls.js setup plays — at the
+    // smallest size; the card's own link is the fallback.
     const m = /doppiocdn\.([a-z]+)\/(?:hls|b-hls-\d+)\/(\d+)\//.exec(src);
-    const master = m ? SCE.mouflon.masterUrl(m[2], m[1]) + '?playlistType=lowLatency' : '';
+    const master = m ? SCE.mouflon.masterUrl(m[2], m[1]) : '';
     const open = (url, fallback) => {
       peekHls = SCE.mouflon.player(peekVideo, url, { startLevel: 0, capLevelToPlayerSize: true, maxBufferLength: 6 });
       if (!peekHls) return;
