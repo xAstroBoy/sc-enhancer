@@ -1,0 +1,165 @@
+<title>Token Price Reality</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@500;700;900&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@500&display=swap">
+<style>
+  /* layout: one column of plain cards, a ledger-style calculator; the money column is the point, so numbers are set in mono */
+  :root {
+    --bg: #f6f4ef; --fg: #1d1b18; --muted: #6b665d; --line: #dcd7cc; --card: #ffffff;
+    --viewer: #1f5fbf; --site: #8a8378; --studio: #c77a16; --her: #1d8a4f; --accent: #b3263c;
+    --display: "Archivo", "Segoe UI", system-ui, sans-serif; --body: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif; --mono: "IBM Plex Mono", Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --bg: #15140f; --fg: #f1ede4; --muted: #a39d90; --line: #343128; --card: #1e1c16; --viewer: #6ea2ff; --site: #9c958a; --studio: #e9a04a; --her: #58cf8a; --accent: #ff6b7a; color-scheme: dark } }
+  :root[data-theme="dark"] { --bg: #15140f; --fg: #f1ede4; --muted: #a39d90; --line: #343128; --card: #1e1c16; --viewer: #6ea2ff; --site: #9c958a; --studio: #e9a04a; --her: #58cf8a; --accent: #ff6b7a; color-scheme: dark }
+  * { box-sizing: border-box }
+  body { background: var(--bg); color: var(--fg); font: 16px/1.5 var(--body); padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); padding-block: 32px 64px }
+  main { max-width: 760px; margin: 0 auto; display: flex; flex-direction: column; gap: 28px }
+  h1 { font: 900 clamp(30px, 6vw, 44px)/1.05 var(--display); margin: 0; text-wrap: balance; letter-spacing: -.01em }
+  h2 { font: 700 18px/1.3 var(--display); margin: 0 0 10px }
+  p { margin: 0; max-width: 62ch }
+  .lede { font-size: 18px; color: var(--muted) }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 18px }
+  .num { font-family: var(--mono); font-variant-numeric: tabular-nums }
+  label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px }
+  input[type=number], input[type=text], select { width: 100%; height: 40px; padding: 0 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--fg); font: 500 15px var(--mono) }
+  input:focus-visible, select:focus-visible, button:focus-visible { outline: 2px solid var(--viewer); outline-offset: 2px }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px }
+  .split { display: flex; height: 22px; border-radius: 6px; overflow: hidden; margin: 14px 0 8px; background: var(--line) }
+  .split i { display: block; height: 100%; transition: width .2s }
+  .legend { display: flex; flex-wrap: wrap; gap: 8px 18px; font-size: 14px }
+  .legend b { display: inline-block; width: 11px; height: 11px; border-radius: 3px; margin-right: 6px; vertical-align: -1px }
+  .legend .v { font-family: var(--mono) }
+  table { width: 100%; border-collapse: collapse; font-size: 15px }
+  th, td { padding: 9px 8px; text-align: right; border-top: 1px solid var(--line); white-space: nowrap }
+  th { color: var(--muted); font-weight: 600; font-size: 13px; border-top: 0 }
+  th:first-child, td:first-child { text-align: left; white-space: normal; width: 100% }
+  td.her { color: var(--her); font-weight: 600 }
+  td.viewer { color: var(--viewer) }
+  .tablewrap { overflow-x: auto }
+  .menu { display: flex; flex-direction: column; gap: 8px }
+  .menu .row { display: grid; grid-template-columns: 1fr 110px 36px; gap: 8px; align-items: center }
+  .menu .row input[type=text] { font-family: var(--body) }
+  button { height: 40px; padding: 0 14px; border-radius: 8px; border: 1px solid var(--line); background: var(--card); color: var(--fg); font: 600 14px var(--body); cursor: pointer }
+  button.x { width: 36px; padding: 0; color: var(--muted) }
+  button.add { align-self: flex-start }
+  .big { font: 700 28px/1.1 var(--display) }
+  .stat { display: flex; flex-direction: column; gap: 2px }
+  .stat small { color: var(--muted); font-size: 13px }
+  .callout { border-left: 4px solid var(--accent); padding-left: 14px; color: var(--fg) }
+  .foot { font-size: 13px; color: var(--muted) }
+  @media (prefers-reduced-motion: reduce) { .split i { transition: none } }
+</style>
+
+<main>
+  <header>
+    <h1>What a token is really worth to you</h1>
+    <p class="lede" style="margin-top:10px">Viewers buy tokens at one price. The site pays you a much smaller one. If you work with a studio, you keep only part of that. Put your own numbers in and see what each item on your tip menu actually puts in your pocket.</p>
+  </header>
+
+  <section class="card">
+    <h2>Your numbers</h2>
+    <div class="grid">
+      <div><label for="cost">What a viewer pays per token ($)</label><input id="cost" type="number" step="0.005" min="0.001" value="0.10"></div>
+      <div><label for="payout">What the site pays you per token ($)</label><input id="payout" type="number" step="0.005" min="0.001" value="0.05"></div>
+      <div><label for="studio">Share your studio keeps (%)</label><input id="studio" type="number" step="1" min="0" max="99" value="0"></div>
+    </div>
+    <p class="foot" style="margin-top:12px">Defaults: the smallest token packages come to about $0.10 per token for the viewer; the model-side payout commonly quoted is $0.05 per token. Studio deals vary; 40–60 % kept by the studio is common. Change anything that differs for you.</p>
+  </section>
+
+  <section class="card">
+    <h2>Where one viewer dollar goes</h2>
+    <div class="split" id="bar" aria-hidden="true"></div>
+    <div class="legend" id="legend"></div>
+    <p style="margin-top:12px" id="summary"></p>
+  </section>
+
+  <section class="card">
+    <h2>Your tip menu, in money</h2>
+    <p class="foot" style="margin-bottom:10px">Edit the lines. The last column is what reaches you after the site and the studio.</p>
+    <div class="menu" id="menu"></div>
+    <button class="add" id="add" type="button" style="margin-top:10px">+ Add a line</button>
+    <div class="tablewrap" style="margin-top:14px">
+      <table id="table">
+        <thead><tr><th>Item</th><th>Tokens</th><th>Viewer pays</th><th>Site pays out</th><th>You keep</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Private shows, per minute and per hour</h2>
+    <div class="grid" style="margin-bottom:12px">
+      <div><label for="prate">Private rate (tokens / minute)</label><input id="prate" type="number" step="1" min="0" value="44"></div>
+      <div><label for="srate">Spy rate (tokens / minute)</label><input id="srate" type="number" step="1" min="0" value="16"></div>
+    </div>
+    <div class="tablewrap">
+      <table id="rates">
+        <thead><tr><th>Show</th><th>Tokens</th><th>Viewer pays</th><th>Site pays out</th><th>You keep</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="card callout">
+    <h2>The question to ask yourself</h2>
+    <p id="ask"></p>
+  </section>
+
+  <p class="foot">This page runs entirely in your browser and stores nothing. Token prices and payout rates are the publicly visible ones at the time of writing; your contract may differ, so use your own figures. It is a calculator, not advice.</p>
+</main>
+
+<script>
+  const $ = id => document.getElementById(id);
+  const money = n => '$' + n.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const pct = n => Math.round(n * 100) + '%';
+  let menu = [
+    { name: 'Hello / PM', tokens: 4 }, { name: 'Flash', tokens: 30 }, { name: 'Dance', tokens: 55 },
+    { name: 'Spank', tokens: 25 }, { name: 'Oil show', tokens: 38 }, { name: 'Full show', tokens: 777 },
+  ];
+  function params() {
+    const cost = Math.max(0.001, Number($('cost').value) || 0.10);
+    const payout = Math.min(cost, Math.max(0.001, Number($('payout').value) || 0.05));
+    const studio = Math.min(99, Math.max(0, Number($('studio').value) || 0)) / 100;
+    return { cost, payout, studio, her: payout * (1 - studio) };
+  }
+  function renderMenu() {
+    const box = $('menu'); box.textContent = '';
+    menu.forEach((m, i) => {
+      const row = document.createElement('div'); row.className = 'row';
+      const name = document.createElement('input'); name.type = 'text'; name.value = m.name; name.id = 'name' + i; name.setAttribute('aria-label', 'Item ' + (i + 1) + ' name');
+      name.addEventListener('input', () => { m.name = name.value; renderTables(); });
+      const tk = document.createElement('input'); tk.type = 'number'; tk.min = '1'; tk.value = m.tokens; tk.id = 'tk' + i; tk.className = 'num'; tk.setAttribute('aria-label', 'Item ' + (i + 1) + ' tokens');
+      tk.addEventListener('input', () => { m.tokens = Number(tk.value) || 0; renderTables(); });
+      const x = document.createElement('button'); x.type = 'button'; x.className = 'x'; x.textContent = '✕'; x.setAttribute('aria-label', 'Remove ' + (m.name || 'item'));
+      x.addEventListener('click', () => { menu.splice(i, 1); renderMenu(); renderTables(); });
+      row.append(name, tk, x); box.append(row);
+    });
+  }
+  function rowHtml(label, tokens, p) {
+    return `<tr><td>${label}</td><td class="num">${tokens}</td><td class="num viewer">${money(tokens * p.cost)}</td><td class="num">${money(tokens * p.payout)}</td><td class="num her">${money(tokens * p.her)}</td></tr>`;
+  }
+  function renderTables() {
+    const p = params();
+    $('table').querySelector('tbody').innerHTML = menu.filter(m => m.tokens > 0).map(m => rowHtml(escape(m.name || 'Item'), m.tokens, p)).join('');
+    const pr = Number($('prate').value) || 0, sr = Number($('srate').value) || 0;
+    const rows = [];
+    if (pr) rows.push(['Private · 1 minute', pr], ['Private · 10 minutes', pr * 10], ['Private · 1 hour', pr * 60]);
+    if (sr) rows.push(['Spy · 1 minute', sr], ['Spy · 1 hour', sr * 60]);
+    $('rates').querySelector('tbody').innerHTML = rows.map(([l, t]) => rowHtml(l, t, p)).join('');
+    // the dollar bar
+    const site = (p.cost - p.payout) / p.cost, studio = (p.payout * p.studio) / p.cost, her = p.her / p.cost;
+    const bar = $('bar'); bar.innerHTML = '';
+    for (const [w, c, t] of [[her, 'var(--her)', 'you'], [studio, 'var(--studio)', 'studio'], [site, 'var(--site)', 'site']]) {
+      if (w <= 0) continue;
+      const i = document.createElement('i'); i.style.width = (w * 100) + '%'; i.style.background = c; i.title = t + ' ' + pct(w); bar.append(i);
+    }
+    $('legend').innerHTML = [[her, 'var(--her)', 'You'], [studio, 'var(--studio)', 'Studio'], [site, 'var(--site)', 'Site']]
+      .filter(([w]) => w > 0).map(([w, c, t]) => `<span><b style="background:${c}"></b>${t} <span class="v">${pct(w)} · ${money(w)}</span></span>`).join('');
+    $('summary').innerHTML = `Of every <span class="num" style="color:var(--viewer)">$1.00</span> a viewer spends, <span class="num" style="color:var(--her);font-weight:600">${money(her)}</span> reaches you. The site keeps ${money(site)} before you see anything${p.studio ? `, and your studio takes ${money(studio)} of the rest` : ''}.`;
+    const full = menu.find(m => /show/i.test(m.name) && m.tokens >= 100) || menu[menu.length - 1];
+    $('ask').textContent = full && full.tokens ? `"${full.name}" costs the viewer ${money(full.tokens * p.cost)}. You get ${money(full.tokens * p.her)} for it. Is that the price you would set if the menu were written in dollars?` : 'Put a show on the menu above to see what it is worth to you.';
+  }
+  const escape = s => s.replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  for (const id of ['cost', 'payout', 'studio', 'prate', 'srate']) $(id).addEventListener('input', renderTables);
+  $('add').addEventListener('click', () => { menu.push({ name: '', tokens: 20 }); renderMenu(); renderTables(); const last = document.querySelector('#menu .row:last-child input'); if (last) last.focus(); });
+  renderMenu(); renderTables();
+</script>

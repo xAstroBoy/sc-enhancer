@@ -1,0 +1,23 @@
+{
+  "manifest_version": 3,
+  "name": "SC Enhancer",
+  "version": "0.2.0",
+  "description": "A better Stripchat: token counter, giveaway auto-claim, DM media gallery, bot remover, auto-reload.",
+  "permissions": ["storage", "alarms", "notifications"],
+  "background": { "service_worker": "src/background.js" },
+  "action": { "default_title": "SC Enhancer: open the model finder" },
+  "host_permissions": ["*://*.stripchat.com/*", "*://*.doppiocdn.com/*", "*://*.doppiocdn.org/*", "*://*.doppiocdn.net/*", "*://*.doppiocdn.live/*", "*://*.doppiocdn.media/*"],
+  "content_scripts": [
+    {
+      "matches": ["*://*.stripchat.com/*"],
+      "js": ["src/page.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": ["*://*.stripchat.com/*"],
+      "js": ["src/store.js", "src/media.js", "src/browse.js", "src/video.js", "vendor/hls.min.js", "src/mouflon.js", "src/streamon.js", "src/performer.js", "src/player.js", "src/ui.js", "src/inline.js", "src/content.js"],
+      "run_at": "document_start"
+    }
+  ]
+}

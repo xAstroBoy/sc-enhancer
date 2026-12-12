@@ -1,0 +1,65 @@
+# Builds SC Enhancer as an unsigned iOS app (Safari web extension wrapper) on
+# GitHub's macOS runner. Download the artifact and sign + install it from
+# Windows with Sideloadly (free Apple ID) — see extension/IPHONE.md.
+name: iOS Safari extension (unsigned IPA)
+
+on:
+  workflow_dispatch:
+  push:
+    paths: ['extension/**', '.github/workflows/ios-safari.yml']
+
+jobs:
+  build:
+    # Fan out across every standard (free-tier) macOS pool at once. Whichever
+    # frees a runner first produces the IPA; the others can be ignored. None of
+    # these are the paid "large"/"xlarge" machines, so all stay within the free
+    # minutes. fail-fast is off so one pool being unavailable never cancels the
+    # rest.
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-13, macos-14, macos-15, macos-latest]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare the Safari manifest
+        run: |
+          rm -rf /tmp/sce && mkdir -p /tmp/sce
+          cp -R extension/src extension/vendor extension/finder.html extension/performer.html extension/icon.png /tmp/sce/
+          cp extension/manifest.safari.json /tmp/sce/manifest.json
+          ls -R /tmp/sce | head -50
+
+      - name: Convert to an Xcode project
+        run: |
+          xcrun safari-web-extension-converter /tmp/sce \
+            --project-location /tmp/xc --app-name "SC Enhancer" \
+            --bundle-identifier local.sc-enhancer --ios-only --no-open --no-prompt --copy-resources --force
+          ls "/tmp/xc/SC Enhancer"
+          xcodebuild -list -project "/tmp/xc/SC Enhancer/SC Enhancer.xcodeproj"
+
+      - name: Build for device, signing disabled
+        run: |
+          set -o pipefail
+          SCHEME=$(xcodebuild -list -json -project "/tmp/xc/SC Enhancer/SC Enhancer.xcodeproj" | python3 -c 'import json,sys; s=json.load(sys.stdin)["project"]["schemes"]; print(next((x for x in s if "iOS" in x), s[0]))')
+          echo "scheme: $SCHEME"
+          xcodebuild -project "/tmp/xc/SC Enhancer/SC Enhancer.xcodeproj" -scheme "$SCHEME" \
+            -sdk iphoneos -configuration Release -derivedDataPath /tmp/dd \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            IPHONEOS_DEPLOYMENT_TARGET=16.4 build | tail -60
+
+      - name: Package the IPA
+        run: |
+          APP=$(find /tmp/dd/Build/Products -maxdepth 2 -name "*.app" -path "*iphoneos*" | head -1)
+          echo "app: $APP"
+          rm -rf /tmp/ipa && mkdir -p /tmp/ipa/Payload
+          cp -R "$APP" /tmp/ipa/Payload/
+          cd /tmp/ipa && zip -qry "SC-Enhancer-unsigned.ipa" Payload
+          ls -la /tmp/ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SC-Enhancer-unsigned-ipa-${{ matrix.runner }}
+          path: /tmp/ipa/SC-Enhancer-unsigned.ipa
+          retention-days: 14

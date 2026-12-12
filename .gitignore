@@ -1,0 +1,24 @@
+# Session captures — contain cookies, auth tokens and the account id. Never publish.
+*.har
+*.html
+!extension/**/*.html
+error.log
+*.log
+
+# A separate project with its own build artifacts; not part of the extension.
+/StreaMonitor-CPP
+/StreaMonitor-CPP/
+
+# Loose top-level prototypes, superseded by extension/src.
+/app_blacklist.js
+/media_viewer.js
+/reload.js
+/performer.html
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+node_modules/
+
+# downloaded build artifacts
+/ipa-out/
