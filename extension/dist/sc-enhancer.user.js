@@ -6806,11 +6806,15 @@
     const seg = (a.getAttribute('href') || '').split('?')[0].split('/').filter(Boolean);
     if (seg.length !== 1) return null;             // /username, never /girls/vr or /cam/x
     const name = seg[0].toLowerCase();
-    if (!SCE.streams[name]) return null;
-    return { a, name };
+    // The card's link carries the model id (data-model-id), which is the
+    // stream's name: enough to open her stream even when the list that drew
+    // this strip never passed through us (the slidable category strips).
+    const id = /^\d+$/.test(a.getAttribute('data-model-id') || '') ? a.getAttribute('data-model-id') : '';
+    if (!SCE.streams[name] && !id) return null;
+    return { a, name, id };
   }
-  function peekStart(a, name) {
-    const src = SCE.streams[name];
+  function peekStart(a, name, id) {
+    const src = SCE.streams[name] || (id ? SCE.mouflon && SCE.mouflon.masterUrl(id, 'media') : '');
     if (!src || !SCE.mouflon || !a.isConnected) return;
     // her stream is DRM: our player has no licence, so the peek could not play
     if (SCE.drmSeen && SCE.drmSeen.has(String(name).toLowerCase())) return;
@@ -6853,7 +6857,7 @@
     if (!hit) { if (peekCard && !peekCard.contains(t)) peekStop(); return; }
     if (hit.name === peekName) return;
     peekStop();
-    peekTimer = setTimeout(() => peekStart(hit.a, hit.name), 350); // a glance should not start it
+    peekTimer = setTimeout(() => peekStart(hit.a, hit.name, hit.id), 350); // a glance should not start it
   }
   function onPeekOut(ev) {
     if (!peekCard) return;
