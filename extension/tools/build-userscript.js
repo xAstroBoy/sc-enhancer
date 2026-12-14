@@ -76,7 +76,7 @@ const shim = `
   };
   // other tabs' writes (when the script manager offers value change events)
   if (typeof GM_addValueChangeListener === 'function') {
-    for (const k of ['settings', 'counter', 'lottery', 'streamon']) {
+    for (const k of ['settings', 'counter', 'lottery', 'lotteryEvent', 'notifsReadAt', 'streamon']) {
       try { GM_addValueChangeListener('sce:' + k, (name, oldV, newV, remote) => { if (!remote) return; const ch = {}; ch[k] = { oldValue: parse(oldV), newValue: parse(newV) }; for (const fn of changeListeners) { try { fn(ch, 'local'); } catch (e) {} } }); } catch (e) {}
     }
   }

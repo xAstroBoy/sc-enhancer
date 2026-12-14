@@ -289,6 +289,7 @@
           // chat history replays older tips: only count what happened since the counter started
           const at = Date.parse(t.at);
           if (at && at < c.since) continue;
+          if (at && m.since && at < m.since) continue; // before this model was reset
           if (m.seen.includes(t.id)) continue;
           m = modelRec(c, t.modelId);
           m.seen.push(t.id);
@@ -356,6 +357,22 @@
         m.privates = (m.privates || []).concat({ type: a.type, start: a.start, end: Date.now(), rate: a.rate, est, spyEst: Math.round(a.spyEst || 0) }).slice(-20);
         pushLog(c, { kind: 'awayEnd', amount: est + Math.round(a.spyEst || 0), modelId: String(modelId), showType: a.type, sec });
         m.away = null;
+      });
+    },
+    // Start one model's numbers again from zero: her room tips, tippers, the
+    // shows with me and her estimated earnings from shows with others. Tip ids
+    // already seen are kept so the chat history replayed on reload can't count
+    // them again; a show running right now keeps going from this moment.
+    resetModel(id) {
+      id = String(id);
+      mutate(c => {
+        const old = c.models[id];
+        if (!old) return;
+        const m = { name: old.name || '', room: 0, count: 0, mine: 0, tippers: {}, seen: old.seen || [], since: Date.now() };
+        if (old.away) m.away = Object.assign({}, old.away, { start: Date.now(), spyEst: 0 });
+        c.models[id] = m;
+        if (c.show && String(c.show.modelId) === id) { c.show.start = Date.now(); c.show.tokens = 0; }
+        c.log = c.log.filter(e => String(e.modelId) !== id);
       });
     },
     clear() {
@@ -444,6 +461,7 @@
         SCE.emit('settings', SCE.settings);
       }
       if (changes.lottery && changes.lottery.newValue) SCE.emit('lotteryStore', changes.lottery.newValue);
+      if (changes.lotteryEvent && changes.lotteryEvent.newValue) SCE.emit('lotteryEvent', changes.lotteryEvent.newValue);
       if (changes.notifsReadAt && changes.notifsReadAt.newValue) SCE.emit('notifsRead', changes.notifsReadAt.newValue);
       if (changes.bgLottery && changes.bgLottery.newValue) { SCE.bgLottery = changes.bgLottery.newValue; SCE.emit('lottery'); }
     });

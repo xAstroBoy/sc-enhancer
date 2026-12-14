@@ -33,8 +33,10 @@
     if (!trackedTimer) trackedTimer = setTimeout(() => { trackedTimer = 0; post('tracked', { n: tracked }); tracked = 0; }, 2000);
   }
 
-  // ---------- session (memory only — never persisted, never sent to the extension) ----------
-  const session = { meId: null, csrf: null, frontVersion: null, auth: null }; // auth = the site's own "authorization" header value
+  // ---------- session ----------
+  // auth = the site's own "authorization" header value. Kept in memory; the one
+  // exception is shareAuth(), which hands the giveaway service its copy.
+  const session = { meId: null, csrf: null, frontVersion: null, auth: null };
 
   // ---------- url matching ----------
   const API_RE = /\/api\/front\//;
@@ -54,6 +56,7 @@
     counters: /\/api\/front\/v\d+\/users\/(\d+)\/notifications\/counters(\?|$)/,
     notifs: /\/api\/front\/v\d+\/users\/(\d+)\/notifications(\?|$)/,
     notifAny: /\/api\/front\/(?:v\d+\/)?users\/\d+\/notifications\b/,
+    notifReadAll: /\/api\/front\/(?:v\d+\/)?users\/\d+\/notifications\/all(\?|$)/,
     promo: /\/api\/front\/(?:v\d+\/)?purchase\/(?:digest\/config|promo-config)/,
     hlsMaster: /edge-hls\.doppiocdn\.[a-z]+\/hls\/[^/]+\/master\/[^?]+\.m3u8/,
     // Every way the site hands out a list of models: the grid, its pager, the
@@ -89,7 +92,10 @@
       if (method !== 'GET' && R.convRead.test(String(url))) markedReadAt = Date.now();
       // reading or clearing the bell in this tab: the other tabs never hear
       // about it, so tell them ourselves
-      if (method !== 'GET' && R.notifAny.test(String(url))) post('notifsRead', { at: Date.now() });
+      if (method !== 'GET' && R.notifAny.test(String(url))) {
+        if (method === 'PUT' && R.notifReadAll.test(String(url))) bellReadAll();
+        post('notifsRead', { at: Date.now() });
+      }
       if (typeof body === 'string' && body.charCodeAt(0) === 123 && body.includes('csrfToken')) {
         const b = JSON.parse(body);
         if (b.csrfToken) {
@@ -195,6 +201,7 @@
   function filterConversations(data) {
     if (!data || !Array.isArray(data.conversations)) return data;
     const mass = data.conversations.filter(cfg.hideMassOnlyTalk ? isAdsOnly : isMass);
+    // unreadPrivateMessagesCount is a count of messages, not of conversations
     unreadMass = mass.reduce((n, c) => n + (Number(c.unread) || 0), 0);
     post('inbox', {
       total: data.conversations.length,
@@ -226,54 +233,143 @@
       data.unreadPrivateMessagesCount = Math.max(0, data.unreadPrivateMessagesCount - unreadMass);
       if (!data.unreadPrivateMessagesCount) data.hasUnreadConversation = false;
     }
-    if (typeof data.unreadCount === 'number') {
-      // notifications we hide must not keep the bell lit, and a tab that just
-      // read them tells the others, which the site itself never does
-      const left = Math.max(0, data.unreadCount - hiddenNotifs - notifsReadElsewhere);
-      // The badge is polled on its own; which notifications are hidden is only
-      // known from the list, which the site fetches only when the bell opens.
-      // So when the badge still claims unread we have not seen the list for,
-      // the list is fetched here, quietly, to learn whether those are the empty
-      // or hidden kind — and the next poll then shows the honest count.
-      if (left > 0 && Date.now() - notifsKnownAt > 15000) reconcileNotifs();
-      data.unreadCount = left;
-    }
+    // notifications we hide must not keep the bell lit
+    if (typeof data.unreadCount === 'number') data.unreadCount = Math.max(0, data.unreadCount - hiddenIds.size);
     if (cfg.onlyPeopleNotifications && typeof data.unreadNewsCount === 'number') data.unreadNewsCount = 0;
+    if (typeof data.unreadCount === 'number') {
+      bell.unread = data.unreadCount;
+      bell.news = Number(data.unreadNewsCount) || 0;
+      bell.known = true;
+      bell.seq++;
+      // Which of the unread ones are a hidden kind is only known from the
+      // list, and the site asks for that only when the bell is opened.
+      if (bell.unread > 0) syncBellSoon();
+    }
     return data;
   }
-  // another tab marked the bell read; until the server agrees, keep it clear here
-  let notifsReadElsewhere = 0;
-  let lastNotifIds = [];
-  let notifsKnownAt = 0;          // when we last saw the real list
-  let notifReconciling = false;
-  // Fetch the notification list ourselves so the badge can be corrected without
-  // the bell ever being opened. Debounced by notifsKnownAt at the call site.
-  async function reconcileNotifs() {
-    if (notifReconciling || session.meId == null) return;
-    notifReconciling = true;
+
+  // ---------- the bell's count ----------
+  // The "(n)" in the tab title and the number on the bell are one value in the
+  // site's store: unreadCount + unreadNewsCount. The site asks the server for
+  // it once, when the page loads, and from then on only keeps its own tally:
+  //   newNotification#me              +1
+  //   notificationDeleted#me          -1, but only when the push says isRead:false
+  //   PUT …/notifications/all         =0 (sent when the bell is opened with
+  //                                       unread ones and at least one card)
+  // So a tab that did not read the invite itself never counts it down: another
+  // tab opens the bell, the invite is answered, the push arrives isRead:true,
+  // and the "(1)" stays until a reload. The same happens when the count is for
+  // something the list does not show, because the read-all is never sent.
+  // The tally is mirrored here, compared with the server whenever it may have
+  // drifted, and brought down through the site's own channel.
+  const bell = { unread: 0, news: 0, known: false, seq: 0 };
+  // Unread notifications of a kind we keep from the site: the server counts
+  // them, the site neither lists nor counts them.
+  const hiddenIds = new Set();
+  // The site's own readout of its count, on the pages that put it in the title.
+  function titleCount() {
+    const m = /^\((\d+)\)\s/.exec(String(document.title || ''));
+    return m ? Number(m[1]) : 0;
+  }
+  // The bell was opened: the site marks everything read and zeroes its count.
+  function bellReadAll() {
+    bell.unread = 0;
+    bell.news = 0;
+    bell.seq++;
+    hiddenIds.clear();
+  }
+  // What the site does with a push on its two notification channels, followed
+  // here so the tally stays the same as its own. False: it must not see it.
+  function bellPush(push) {
+    const ch = push && push.channel;
+    const data = push && push.pub && push.pub.data;
+    if (typeof ch !== 'string' || !data || typeof data !== 'object') return true;
+    if (ch.startsWith('newNotification#')) {
+      const n = data.notification && typeof data.notification === 'object' ? data.notification : data;
+      const type = String(n.type || '');
+      if (type && !notifTypeShown(type)) {
+        if (n.id != null) hiddenIds.add(n.id);
+        return false;
+      }
+      // the site skips the count for "she is online" when you are in her room
+      const name = data.user && data.user.username;
+      let room = '';
+      try { room = decodeURIComponent(location.pathname.split('/')[1] || ''); } catch (e) {}
+      if (!(type === 'modelOnline' && name && String(name) === room)) bell.unread++;
+      bell.seq++;
+      return true;
+    }
+    if (ch.startsWith('notificationDeleted#')) {
+      if (hiddenIds.delete(data.notificationId)) return false;
+      bell.seq++;
+      if (!data.isRead) bell.unread = Math.max(0, bell.unread - 1);
+      // read somewhere else: the site leaves its count where it is
+      else if (bell.unread > 0 || titleCount()) syncBellSoon();
+      return true;
+    }
+    return true;
+  }
+  // Take `extra` off the site's count. `notificationDeleted` with isRead:false
+  // is its only way down by one; id 0 matches no card, so nothing is removed
+  // from the panel. One open socket only, or a stale one would count twice.
+  function lowerBell(extra) {
+    if (extra <= 0 || session.meId == null) return false;
+    let deliver = null;
+    for (const d of sockets) {
+      if (!d.ws || d.ws.readyState !== 1) { if (d.ws && d.ws.readyState === 3) sockets.delete(d); continue; }
+      if (d.main || !deliver || !deliver.main) deliver = d; // the site's socket, not the room extensions' one
+    }
+    if (!deliver) return false;
+    const frame = JSON.stringify({ push: { channel: `notificationDeleted#${session.meId}`,
+      pub: { data: { additionalData: {}, isRead: false, notificationId: 0 } } } });
+    for (let i = 0; i < extra; i++) deliver(frame);
+    return true;
+  }
+  let bellSyncing = false, bellSyncAgain = false, bellSyncTimer = 0, bellSyncAt = 0;
+  function syncBellSoon(delay) {
+    if (bellSyncTimer) return;
+    bellSyncTimer = setTimeout(() => { bellSyncTimer = 0; syncBell(); }, delay == null ? 400 : delay);
+  }
+  // Ask the server what is really unread and bring the site's count down to
+  // it. Never up: a notification the site has not heard of has no card to show.
+  async function syncBell() {
+    if (session.meId == null) return;
+    if (bellSyncing) { bellSyncAgain = true; return; }
+    bellSyncing = true;
+    bellSyncAt = Date.now();
+    const seq = bell.seq;
     try {
-      const r = await apiCall('GET', `/api/front/v2/users/${session.meId}/notifications?limit=40`);
-      if (r.ok && r.data && Array.isArray(r.data.notifications)) {
-        const unread = r.data.notifications.filter(n => n && !n.isRead);
-        hiddenNotifs = unread.filter(n => !notifKept(n)).length;
-        notifsKnownAt = Date.now();
+      const base = `/api/front/v2/users/${session.meId}/notifications`;
+      const [c, l] = await Promise.all([apiCall('GET', `${base}/counters`), apiCall('GET', base)]);
+      if (seq !== bell.seq) bellSyncAgain = true; // the count moved while we asked: this answer is stale
+      else if (c.ok && l.ok && c.data && typeof c.data.unreadCount === 'number' && l.data && Array.isArray(l.data.notifications)) {
+        const hidden = l.data.notifications.filter(n => n && !n.isRead && !notifKept(n));
+        hiddenIds.clear();
+        for (const n of hidden) if (n.id != null) hiddenIds.add(n.id);
+        const target = Math.max(0, c.data.unreadCount - hidden.length);
+        // where the title shows the count, that is the site's own figure
+        const shown = titleCount();
+        if (shown) bell.unread = Math.max(0, shown - bell.news);
+        const extra = bell.unread - target;
+        if (extra > 0 && lowerBell(extra)) bell.unread = target;
       }
     } catch (e) {}
-    notifReconciling = false;
+    bellSyncing = false;
+    if (bellSyncAgain) { bellSyncAgain = false; syncBellSoon(); }
   }
-  // The site only learns about a notification disappearing through its own
-  // socket, which is why a second tab keeps the badge lit until it is
-  // reloaded. It subscribes to `notificationDeleted#<me>`, so the same message
-  // is handed to it here, carrying the ids this tab knows are gone.
-  function notifsClearedElsewhere(count) {
-    notifsReadElsewhere = Math.max(notifsReadElsewhere, Number(count) || lastNotifIds.length || 1);
-    if (session.meId == null || !lastNotifIds.length) return;
-    for (const id of lastNotifIds) {
-      const frame = JSON.stringify({ push: { channel: `notificationDeleted#${session.meId}`,
-        pub: { data: { additionalData: {}, id, notificationId: id, recordId: id } } } });
-      for (const deliver of sockets) deliver(frame);
-    }
-    lastNotifIds = [];
+  // Coming back to a tab that still shows a count: it may have been read on
+  // another device, which no tab of this browser can tell us.
+  try {
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden || Date.now() - bellSyncAt < 20000) return;
+      if (bell.unread > 0 || titleCount()) syncBellSoon();
+    });
+  } catch (e) {}
+  // Another tab read or cleared the bell. The request that did it may still be
+  // on its way, so the server is asked a moment later, and once more after.
+  function notifsClearedElsewhere() {
+    syncBellSoon(1500);
+    setTimeout(() => { if (bell.unread > 0 || titleCount()) syncBellSoon(0); }, 7000);
   }
 
   // The site's own purchase promos (banners, modals, "limited offer" strips).
@@ -421,19 +517,27 @@
     if (!n || typeof n !== 'object') return true;
     if (n.isDeleted) return true;
     if (!n.type) return true;
+    // What a person did is never "empty": a friend invite arrives with
+    // `payload: []` and its sender in the `friendships` / `users` lists beside it.
+    if (NOTIF_ALWAYS.has(String(n.type)) || PEOPLE_NOTIF.test(String(n.type))) return false;
     const hasBody = (Array.isArray(n.payload) ? n.payload.length : n.payload && typeof n.payload === 'object' && Object.keys(n.payload).length) ||
       n.recordId != null || (n.offlineTip && Object.keys(n.offlineTip).length);
     return !hasBody;
   }
-  function notifKept(n) {
-    if (notifEmpty(n)) return false;
-    const type = String((n && n.type) || '');
-    const blocked = cfg.blockedNotifTypes || [];
-    if (blocked.includes(type)) return false;
+  // A request that waits for your answer. No switch hides these: the type list
+  // in the settings reads like "which ones do I want", and switching "Friendship
+  // invited" on there used to take the invite out of the bell.
+  const NOTIF_ALWAYS = new Set(['friendshipInvited', 'modelToStudioConnectionRequest']);
+  function notifTypeShown(type) {
+    if (NOTIF_ALWAYS.has(type)) return true;
+    if ((cfg.blockedNotifTypes || []).includes(type)) return false;
     if (!cfg.onlyPeopleNotifications) return true;
     return PEOPLE_NOTIF.test(type);
   }
-  let hiddenNotifs = 0; // how many the last list dropped, to keep the badge honest
+  function notifKept(n) {
+    if (notifEmpty(n)) return false;
+    return notifTypeShown(String((n && n.type) || ''));
+  }
   function filterNotifications(data) {
     if (!data || !Array.isArray(data.notifications)) return data;
     const fresh = [];
@@ -444,15 +548,17 @@
     if (fresh.length) post('notifTypes', fresh);
     harvestNames(data.users, 1);
     noteFriends(data);
-    lastNotifIds = data.notifications.filter(n => n && !n.isRead).map(n => n.id).filter(x => x != null).slice(0, 40);
     // empty/invalid ones are always dropped, even with no filter on, since they
     // show as a blank card and light the bell for nothing
-    const anyFilter = cfg.onlyPeopleNotifications || (cfg.blockedNotifTypes || []).length;
     const keep = data.notifications.filter(notifKept);
-    hiddenNotifs = data.notifications.filter(n => !notifKept(n) && !n.isRead).length;
-    notifsKnownAt = Date.now();
-    if (!anyFilter && hiddenNotifs === 0) return data; // nothing to change
-    data.notifications = keep;
+    // The site marks all read only when its count is up *and* a card is drawn.
+    // A count for more than the list is about to show would stay for good.
+    if (bell.unread > keep.filter(n => !n.isRead).length) syncBellSoon();
+    // Only `notifications` (and `news`) are cut. `friendships`, `users` and
+    // `fanClubSubscriptions` are what the cards are drawn from — an invite's
+    // card is its friendship (by recordId) and that record's inviter — so
+    // they go through whole.
+    if (keep.length !== data.notifications.length) data.notifications = keep;
     if (Array.isArray(data.news) && cfg.onlyPeopleNotifications) data.news = []; // site announcements
     return data;
   }
@@ -792,7 +898,9 @@
         return;
       }
       if ((m = url.match(R.lotteryEntry))) {
-        const u = data && data.user;
+        // an error body ({ title, description }) is not an answer about the entry
+        if (!data || typeof data !== 'object' || !('user' in data)) return;
+        const u = data.user;
         post('lotteryEntry', { lotteryId: m[1], entered: req.method === 'POST' || !!u,
           isWinner: !!(u && u.isWinner), claimed: !!(u && u.isClaimedPrize) });
         return;
@@ -1216,9 +1324,14 @@
               body: String(msg.body || '').slice(0, 140), type: String(msg.type || 'text') });
           }
         } else if (ch.startsWith('newNotification#')) {
+          // { notification, user, friendship, … }: the sender is `user`, beside
+          // the notification — `notification.userId` is you, the one notified.
           const n = (data.notification && data.notification.type) ? data.notification : data;
-          const u = n.userData || n.user || {};
-          post('notif', { type: String(n.type || ''), name: String(u.username || ''), userId: String(u.id || n.userId || '') });
+          const u = data.user || n.userData || n.user || {};
+          if (u.id != null) harvestNames([u], 1);
+          if (notifTypeShown(String(n.type || ''))) {
+            post('notif', { type: String(n.type || ''), name: String(u.username || ''), userId: String(u.id || '') });
+          }
         } else if (ch.startsWith('lotteryChanged')) {
           post('lotteryChanged', null);
         } else if (/^(privateStarted|privateEnded|spyChanged|groupShow|showStarted|showEnded|privateShow)/.test(ch)) {
@@ -1275,7 +1388,8 @@
       }
       const spamOn = cfg.spamFilter !== false && typeof out === 'string' && out.indexOf('newChatMessage@') !== -1;
       const readEcho = typeof out === 'string' && out.indexOf('privateMessagesRead@') !== -1 && Date.now() - markedReadAt <= 20000;
-      if (spamOn || readEcho) {
+      const bellOn = typeof out === 'string' && (out.indexOf('newNotification#') !== -1 || out.indexOf('notificationDeleted#') !== -1);
+      if (spamOn || readEcho || bellOn) {
         const keep = [];
         let dropped = 0, echoes = 0;
         for (const line of out.split('\n')) {
@@ -1287,6 +1401,7 @@
             const msg = data.message && data.message.type ? data.message : data;
             if (spamOn && isSpam(msg)) { dropped++; continue; }
           } else if (isOwnReadEcho(push)) { echoes++; continue; }
+          else if (bellOn && push && !bellPush(push)) { echoes++; continue; } // a kind you switched off
           keep.push(line);
         }
         if (dropped) noteSpam(dropped);
@@ -1330,12 +1445,15 @@
     const addWrapped = ws.addEventListener;
     ws.addEventListener = (type, fn, opts) => { if (type === 'message' && typeof fn === 'function') listeners.add(fn); return addWrapped(type, fn, opts); };
     // hand a locally made frame to the site's handlers (used to make it re-read room apps)
-    sockets.add(text => {
+    const deliver = text => {
       const ev = new MessageEvent('message', { data: text });
       filtered.set(ev, text);
       if (user) { try { user.call(ws, ev); } catch (e) {} }
       for (const fn of listeners) { try { fn.call(ws, ev); } catch (e) {} }
-    });
+    };
+    deliver.ws = ws;
+    deliver.main = !/extensions/i.test(String(ws.url || ''));
+    sockets.add(deliver);
     let user = null, current = null;
     Object.defineProperty(ws, 'onmessage', {
       configurable: true,
@@ -1384,11 +1502,18 @@
     return null;
   }
 
-  async function apiCall(method, path, extra) {
+  // The newer session scheme: the csrf value sits in a readable cookie and the
+  // site repeats it in a header on the calls it has moved over.
+  function sessionCsrf() {
+    try { const m = document.cookie.match(/(?:^|;\s*)__Secure-csrf_token=([^;]+)/); return m ? m[1] : ''; } catch (e) { return ''; }
+  }
+
+  async function apiOnce(method, path, extra, xs) {
     const headers = { Accept: '*/*' };
     const fv = frontVersion();
     if (fv) headers['front-version'] = fv;
     if (session.auth) headers.authorization = session.auth;
+    if (xs) { headers['X-Session-CSRF'] = xs; headers['X-Session-Verify'] = '1'; }
     const opts = { method, credentials: 'include', headers };
     if (method !== 'GET') {
       if (!session.csrf) return { ok: false, status: 0, error: 'no csrf token yet (reload the page)' };
@@ -1399,23 +1524,53 @@
       const res = await origFetch.call(window, path, opts);
       let data = null;
       try { data = await res.json(); } catch (e) {}
-      const error = !res.ok && data && typeof data === 'object' ? String(data.error || data.message || (data.errors && JSON.stringify(data.errors)) || '').slice(0, 120) : '';
-      return { ok: res.ok, status: res.status, data, error: error || (res.ok ? '' : `HTTP ${res.status}`) };
+      // the site's errors read { title, description }
+      let error = !res.ok && data && typeof data === 'object' ? String(data.description || data.error || data.message || (data.errors && JSON.stringify(data.errors)) || '').slice(0, 120) : '';
+      if (!res.ok) error = error ? `${error}, HTTP ${res.status}` : `HTTP ${res.status}`;
+      return { ok: res.ok, status: res.status, data, error };
     } catch (e) {
       return { ok: false, status: 0, error: 'network' };
     }
   }
 
+  // Refused (401 / 403) the plain way: once more with the newer session headers.
+  async function apiCall(method, path, extra) {
+    const r = await apiOnce(method, path, extra, '');
+    if (r.status !== 401 && r.status !== 403) return r;
+    const xs = sessionCsrf();
+    if (!xs) return r;
+    const r2 = await apiOnce(method, path, extra, xs);
+    return r2.status === 401 || r2.status === 403 || r2.status === 0 ? r : r2;
+  }
+
+  // What the extension's background needs to keep entering giveaways with no
+  // Stripchat tab open. Sent when it changes; content.js stores it.
+  let authSent = '';
+  function shareAuth() {
+    if (session.meId == null || !session.auth || !session.csrf) return;
+    const a = { meId: String(session.meId), auth: session.auth, csrf: session.csrf, fv: frontVersion() || '', xcsrf: sessionCsrf() };
+    const key = JSON.stringify(a);
+    if (key === authSent) return;
+    authSent = key;
+    post('lotteryAuth', a);
+  }
+
   async function lotteryPoll() {
+    shareAuth();
     const r = await apiCall('GET', '/api/front/v2/lottery');
-    if (!r.ok || !r.data || r.data.id == null) return;
+    if (!r.ok || !r.data || r.data.id == null) {
+      if (r.status !== 404 && !r.ok) post('lotteryError', { text: `could not read the giveaway (${r.error})` });
+      return;
+    }
     post('lottery', r.data);
     if (session.meId != null) {
       const e = await apiCall('GET', `/api/front/v2/lottery/${r.data.id}/users/${session.meId}`);
       const u = e.ok && e.data && e.data.user;
-      // 200 with a user: entered; any other definite answer (404, 403, 401 …): not entered yet.
-      // Auto-enter waits for exactly this "not entered"; a network failure says nothing.
-      if (e.status > 0) post('lotteryEntry', { lotteryId: String(r.data.id), entered: !!u, isWinner: !!(u && u.isWinner), claimed: !!(u && u.isClaimedPrize) });
+      // Only a 200 says whether you are in: { user: {…} } entered, { user: null } not.
+      // A refusal (401 "access denied") or a network failure says nothing, and
+      // must not be taken for "not entered": the entry call would fail the same way.
+      if (e.ok) post('lotteryEntry', { lotteryId: String(r.data.id), entered: !!u, isWinner: !!(u && u.isWinner), claimed: !!(u && u.isClaimedPrize) });
+      else post('lotteryError', { lotteryId: String(r.data.id), text: `#${r.data.id}: could not read your entry (${e.error})` });
     }
   }
 
@@ -1537,8 +1692,10 @@
     if (type === 'mute' || type === 'unmute') return void moderate(type, String(data.modelId), String(data.userId));
     if (type === 'refreshApps') return void refreshApps(data && data.modelId);
     if (type === 'setLocale') return void setLocale(data && data.locale);
-    if (type === 'settings') cfg = data || {};
-    else if (type === 'lotteryPoll') lotteryPoll();
+    if (type === 'settings') {
+      cfg = data || {};
+      if (bell.unread > 0) syncBellSoon(); // a kind just switched off may be what the bell is counting
+    } else if (type === 'lotteryPoll') lotteryPoll();
     else if (type === 'lotteryEnter') lotteryEnter(String(data.lotteryId));
     else if (type === 'lotteryClaim') lotteryClaim(String(data.lotteryId));
     else if (type === 'inboxScan') inboxScan(data && data.max);

@@ -15,36 +15,42 @@
   const CSS = `
     /* the picture layer only: it sits over her video but under the site's own
        controls, which stay on top and keep working */
+    :where([data-sce-host]){position:relative}
     .sce-stage{position:absolute;inset:0;pointer-events:none;border-radius:inherit;overflow:hidden}
     .sce-stage canvas{position:absolute;inset:0;width:100%;height:100%;display:block;background:#000;
       pointer-events:auto;touch-action:none;cursor:grab;z-index:1}
     .sce-stage canvas.sce-dragging{cursor:grabbing}
-    /* our buttons live in the site's own control row and borrow its look, so
-       they appear and fade with the rest of its controls */
+    /* Our VR choices sit in the layer the site always keeps on show, in one
+       row that starts right after the site's own VR button and is drawn like
+       it (8px corners, small bold capitals on half-black). The row is only
+       there while her VR feed is on, or while there is something to say; it
+       is one line that scrolls sideways rather than wrap over the picture,
+       and it steps aside entirely (the room menu has the same choices) when
+       it would touch one of the site's controls. */
     /* the site's control layers are see-through to the pointer, with only its
        own pieces taking clicks, so ours have to say they take them too */
-    .sce-prow{position:absolute;right:10px;bottom:10px;z-index:6;display:flex;align-items:center;
-      gap:6px;flex-wrap:wrap;justify-content:flex-end;pointer-events:none}
-    .sce-prow>*{pointer-events:auto}
-    /* the stream details move in beside them, laid out along the row */
-    .sce-prow .sce-hud{position:relative;top:auto;left:auto;flex-direction:row;align-items:center;z-index:auto}
-    .sce-prow .sce-hud .sce-stats,.sce-prow .sce-hud .sce-adjust{position:absolute;right:0;bottom:100%;
-      margin-bottom:8px;z-index:2}
-    .sce-vrbtn{appearance:none;border:0;background:rgba(0,0,0,.62);color:#fff;font:inherit;font-weight:600;
-      font-size:13px;cursor:pointer;height:28px;padding:0 10px;border-radius:14px;line-height:1;
-      white-space:nowrap;pointer-events:auto}
-    .sce-vrbtn:hover{background:rgba(0,0,0,.85)}
+    .sce-prow{position:absolute;left:14px;bottom:14px;z-index:1;display:flex;align-items:center;gap:6px;
+      flex-wrap:nowrap;max-width:calc(100% - 28px);overflow-x:auto;overflow-y:hidden;scrollbar-width:none;
+      pointer-events:none;font-family:inherit}
+    .sce-prow::-webkit-scrollbar{display:none}
+    .sce-prow>*{pointer-events:auto;flex:none}
+    .sce-prow.sce-prow--idle,.sce-prow.sce-prow--aside{display:none}
+    .sce-vrbtn{appearance:none;box-sizing:border-box;border:0;background:rgba(0,0,0,.5);color:#fff;font:inherit;font-weight:700;
+      font-size:12px;text-transform:uppercase;cursor:pointer;height:34px;padding:0 12px;border-radius:8px;line-height:1;
+      white-space:nowrap;pointer-events:auto;-webkit-tap-highlight-color:transparent;transition:background-color .12s}
+    .sce-vrbtn:hover{background:rgba(0,0,0,.75)}
     .sce-vrbtn:active{background:rgba(255,255,255,.35)}
-    .sce-vrbtn.on{background:rgba(255,255,255,.3);color:#fff}
-    /* the main choice reads as the main choice */
-    .sce-vrbtn.sce-vrmain{font-weight:800;letter-spacing:.04em}
-    .sce-vrbtn.sce-vrmain.on{background:#e8365d}
-    .sce-vrtag{font:12px/1.35 system-ui,-apple-system,"Segoe UI",sans-serif;color:#fff;opacity:.8;
-      white-space:nowrap;align-self:center;padding:4px 8px;border-radius:12px;background:rgba(0,0,0,.5)}
+    .sce-vrbtn.on{background:#f8f8f8;color:#101010}
+    .sce-vrbtn:focus-visible{outline:2px solid #fff;outline-offset:1px}
+    .sce-vrbtn[hidden],.sce-vrtag[hidden]{display:none}
+    .sce-vrtag{font-size:12px;line-height:1.35;color:#fff;opacity:.8;
+      white-space:nowrap;align-self:center;padding:4px 8px;border-radius:8px;background:rgba(0,0,0,.5);pointer-events:none}
     .sce-vrtag:empty{display:none}
-    .sce-vrmsg{font:12px/1.35 system-ui,-apple-system,"Segoe UI",sans-serif;color:#fff;max-width:420px;
-      padding:5px 10px;border-radius:12px;background:rgba(190,40,40,.92)}
+    .sce-vrmsg{font-size:12px;line-height:1.35;color:#fff;max-width:min(420px,70vw);white-space:normal;
+      padding:6px 10px;border-radius:8px;background:rgba(195,51,67,.94);pointer-events:none}
     .sce-vrmsg:empty{display:none}
+    @media (max-width:1023px),(pointer:coarse){.sce-vrbtn{height:40px;padding:0 14px}.sce-vrtag{display:none}}
+    @media (max-width:479px){.sce-prow{gap:4px}.sce-vrbtn{padding:0 8px;font-size:11px;letter-spacing:0;min-width:40px}}
     /* her VR feed shown as it is sent: both eyes, the way the two cameras saw
        it. While we are unwrapping instead, it only feeds the canvas. */
     .sce-vrraw{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000;
@@ -68,7 +74,18 @@
     if (text != null) n.textContent = text;
     return n;
   };
-  const say = t => { P.note = t || ''; if (msg) msg.textContent = P.note; };
+  // What we have to say goes in our row on the player (and the room menu shows
+  // it too). A note left after falling back to the flat room has nothing to
+  // stay beside, so it leaves by itself.
+  let sayTimer = 0;
+  const say = t => {
+    P.note = t || '';
+    if (msg) msg.textContent = P.note;
+    clearTimeout(sayTimer);
+    if (P.note) sayTimer = setTimeout(() => { if (P.mode === 'flat') say(''); }, 9000);
+    layoutRow();
+    if (SCE.emit) SCE.emit('player');
+  };
 
   // What she is sending, when the room says so: a fish-eye picture with both
   // eyes in the one frame. Only then is unwrapping it worth offering.
@@ -362,10 +379,11 @@
     if (!bar || !video) return;
     const isVr = isVrRoom();
     const onVr = P.mode !== 'flat';
-    // first the choice between the flat room and her VR feed …
-    btnVr.hidden = !isVr;
+    // first the choice between the flat room and her VR feed. The site's own
+    // VR button makes that choice when we answer it, so ours only shows where
+    // the site has none (or its button is left to the site).
+    btnVr.hidden = !isVr || (!!siteVrButton() && !!SCE.settings.vrTakeover);
     btnVr.classList.toggle('on', onVr);
-    btnVr.textContent = onVr ? 'VR' : 'VR';
     btnVr.title = onVr ? 'Back to the flat room' : 'Watch her VR feed instead of the flat room';
     // … then, only once it is on, how to show it
     for (const [b, m] of [[btnLook, 'look'], [btnPair, 'pair'], [btnEye, 'eye']]) {
@@ -383,6 +401,9 @@
     tag.textContent = (h ? (vrVideo && w ? w + '×' + h : h + 'p') : '') +
       (vrVideo ? ' · her VR feed' : '') +
       (g && g.known ? ` · ${Math.round(g.hAngle)}°` : '');
+    // nothing to say about the flat room: the room button has its size
+    tag.hidden = !onVr;
+    layoutRow();
   }
   // Every control is a named action, so the one handler at the top of the page
   // can run it no matter what the site does with the event on the way down.
@@ -400,6 +421,7 @@
     if (!fn) return;
     try { fn(); } catch (e) { console.error('[SCE]', e); }
     paintBar();
+    if (SCE.emit) SCE.emit('player');
   }
   // The site's own row of buttons, where ours belong. Its play, sound, quality
   // and full-screen already drive the element we are driving, so we add only
@@ -427,18 +449,15 @@
     msg = el('span', 'sce-vrmsg');
     tag = el('span', 'sce-vrtag');
     btnVr = press('VR', 'Watch her VR feed instead of the flat room', 'vr');
-    btnVr.classList.add('sce-vrmain');
     btnLook = press('Flat VR', 'The fish-eye opened out flat — drag to look about, wheel to zoom', 'look');
     btnPair = press('Both eyes', 'Exactly as it is sent: the two cameras side by side, nothing bent', 'pair');
     btnEye = press('One eye', 'One of the two cameras, filling the screen, still untouched', 'eye');
     btnCentre = press('Recentre', 'Back to the middle, at the usual width (or press the wheel)', 'centre');
-    bar = [msg, tag, btnVr, btnLook, btnPair, btnEye, btnCentre];
+    bar = [btnVr, btnLook, btnPair, btnEye, btnCentre, tag, msg];
   }
   // The site redraws its controls as it pleases, so ours are put back whenever
-  // they go missing — and only where they belong, in its own row.
-  // One row of our own, inside the layer the site always keeps on show. The
-  // stream details move in beside the buttons, so everything we add to the
-  // player sits together instead of floating in a corner of the picture.
+  // they go missing — and only where they belong: one row of our own, inside
+  // the layer the site always keeps on show, beside its own VR button.
   function placeButtons() {
     if (!bar) buildButtons();
     let layer = null;
@@ -446,17 +465,76 @@
     if (!layer) return false;
     if (!prow || !prow.isConnected || prow.parentElement !== layer) {
       if (!prow) {
-        prow = el('div', 'sce-prow');
+        prow = el('div', 'sce-prow sce-prow--idle');
         prow.setAttribute('data-sce', 'playerrow');
       }
       layer.append(prow);
     }
     for (const n of bar) if (n.parentElement !== prow) prow.append(n);
-    const hud = document.querySelector('.sce-hud');
-    if (hud && hud.parentElement !== prow) prow.insertBefore(hud, prow.firstChild);
+    layoutRow();
     return true;
   }
+  const siteVrButton = () => {
+    const b = document.querySelector('.player-controls-user__watch-vr, .ViewCamPlayer .watch-vr, .player-wrapper .watch-vr');
+    return b && b.getClientRects().length ? b : null;
+  };
+  // Where the row goes, and whether it shows at all. It starts where the
+  // site's own VR button ends, on that button's line; without one it takes the
+  // corner that button would have had. Then it is checked against every one of
+  // the site's controls in the player: touching any of them, it steps aside.
+  const SITE_CONTROLS = 'button, a[href], [role="button"], input, select, .player-controls-user__button';
+  const hits = (a, b) => a.left < b.right - 1 && a.right > b.left + 1 && a.top < b.bottom - 1 && a.bottom > b.top + 1;
+  function layoutRow() {
+    if (!prow || !prow.isConnected) return;
+    const idle = !bar.some(n => !n.hidden && (n.tagName === 'BUTTON' || n.textContent));
+    prow.classList.toggle('sce-prow--idle', idle);
+    prow.classList.remove('sce-prow--aside');
+    if (idle) return;
+    const layer = prow.parentElement, lr = layer.getBoundingClientRect();
+    if (!lr.width || !lr.height) return;
+    const vr = siteVrButton();
+    const s = prow.style;
+    if (vr) {
+      const r = vr.getBoundingClientRect();
+      const left = Math.round(r.right - lr.left + 8);
+      s.left = left + 'px';
+      s.bottom = Math.max(4, Math.round(lr.bottom - r.bottom - (prow.offsetHeight - r.height) / 2)) + 'px';
+      s.maxWidth = Math.max(0, Math.round(lr.width - left - 14)) + 'px';
+    } else { s.left = ''; s.bottom = ''; s.maxWidth = ''; }
+    const pr = prow.getBoundingClientRect();
+    // no room for even one choice beside the site's button: the menu has them
+    let aside = pr.width < 96 && prow.scrollWidth > pr.width + 1;
+    if (!aside) {
+      const host = layer.closest('.player-controls-user, .player-controls-layers') || layer;
+      // every control the site has in the player counts, shown or not: the
+      // ones it fades in on hover or tap must find their place free too
+      for (const c of (host.parentElement || host).querySelectorAll(SITE_CONTROLS)) {
+        if (prow.contains(c) || !c.getClientRects().length) continue;
+        if (hits(pr, c.getBoundingClientRect())) { aside = true; break; }
+      }
+    }
+    prow.classList.toggle('sce-prow--aside', aside);
+    watchControls(layer);
+  }
+  // The site shows, hides and redraws its controls on hover and tap; each time
+  // it does, the row is measured against them again.
+  let ctlWatch = null, ctlFor = null, ctlTimer = 0;
+  function watchControls(layer) {
+    const root = layer.closest('.player-controls-user, .player-controls-layers') || layer;
+    const host = root.parentElement || root;
+    if (ctlFor === host) return;
+    if (ctlWatch) ctlWatch.disconnect();
+    ctlFor = host;
+    ctlWatch = new MutationObserver(muts => {
+      if (muts.every(m => prow && (prow === m.target || prow.contains(m.target)))) return;
+      clearTimeout(ctlTimer);
+      ctlTimer = setTimeout(layoutRow, 30);
+    });
+    ctlWatch.observe(host, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'style', 'hidden'] });
+  }
   P.row = () => prow;
+  P.act = name => run(name);
+  P.isVr = () => isVrRoom();
   // Whether this room is in VR. The cam answer says so outright, but it may not
   // have come yet after a reload — and the site putting its own VR button on
   // the player is the same statement, made in the DOM.
@@ -521,7 +599,10 @@
     // the picture layer goes above her video but before the site's controls,
     // so its own buttons stay on top and keep working
     if (mountedIn !== host || !stage.isConnected) {
-      if (getComputedStyle(host).position === 'static') host.style.position = 'relative';
+      // (a zero-weight rule, see the stylesheet: an inline style set while the
+      // site's own stylesheet is still loading would override its positioning
+      // for good and push the player over the room bar)
+      host.dataset.sceHost = 'stage';
       placeStage(host);
       mountedIn = host;
     }

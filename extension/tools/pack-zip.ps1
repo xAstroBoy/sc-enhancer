@@ -5,7 +5,7 @@ $root = Split-Path -Parent $PSScriptRoot
 $stage = Join-Path $env:TEMP "sce-zip-stage"
 if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
 New-Item -ItemType Directory -Path $stage | Out-Null
-foreach ($item in 'manifest.json', 'icon.png', 'src', 'vendor', 'finder.html', 'performer.html') {
+foreach ($item in 'manifest.json', 'icon.png', 'icon-128.png', 'src', 'vendor', 'finder.html', 'performer.html') {
     Copy-Item (Join-Path $root $item) (Join-Path $stage $item) -Recurse
 }
 $dist = Join-Path $root 'dist'

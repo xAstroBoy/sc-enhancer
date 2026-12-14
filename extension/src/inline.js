@@ -1,118 +1,231 @@
-// SC Enhancer — in-page integration. Instead of floating widgets, our controls
-// are placed inside the site's own interface:
-//   header (.nav-right)            → the Enhancer button that opens the panel
-//   DM header (.messenger-chat-header) → "Media" opens the conversation gallery
-//   room chat (.model-chat-controls)   → repeated-message filter switch
-//   player (around the <video>)        → stream health pill, stats and controls
-// Everything here is plain light-DOM markup that inherits the site's font and
+// SC Enhancer — in-page integration. Nothing here floats over the page: every
+// control lives inside one of the site's own containers, in the site's own
+// look (its fonts, its greys, its pill and tab shapes), and takes no room away
+// from the site's buttons:
+//   header (.header-top .nav-right)        → one icon button that opens the panel
+//   sub-header (.header-sub), phones only  → the same button, where the top bar is full
+//   header (.nav-left), wide screens only  → "Find" beside the site's own links
+//   room bar (.view-cam-controls-wrapper__left) → ONE button: stream health,
+//       recording state, show clock; it opens the room menu (recorder, player
+//       tools, VR views, stream details, chat filter, shortcuts)
+//   room bar, second line (.view-cam-controls) → the money line, in the flow
+//   chat tab bar (.model-chat-nav)         → Income and Recorder tabs, drawn
+//       like the site's tabs (icon + label; icon only on the phone rail)
+//   model cards                            → REC / DRM tags in the site's badge row
+//   DM header, Messages heading, users tab → Media, Clean up, audience details
+// Everything is plain light-DOM markup that inherits the site's font and
 // colours, and is re-attached whenever the site re-renders the area.
 (() => {
   'use strict';
   const SCE = globalThis.SCE;
   if (window.top !== window) return;
 
+  // Colours, radii and sizes are the site's own (taken from its stylesheets):
+  // bars #303133, raised pills #414141 (radius 90px), chat #262626, menus and
+  // tooltips #2e2e2e, text #f8f8f8, quiet text rgba(255,255,255,.5), the tab
+  // underline #c22934, green #82c043, gold #feb601, badges rgba(0,0,0,.7) with
+  // a 4px radius. The light set is used when the page itself is light.
   const CSS = `
-    .sce-hoverfeed{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;z-index:2;
-      background:#000;border-radius:inherit;pointer-events:none;animation:sce-feedin .25s ease-out}
+    :root{--sce-bg:#262626;--sce-bar:#303133;--sce-raise:#414141;--sce-raise-h:#4e4e4e;--sce-menu:#2e2e2e;
+      --sce-line:rgba(255,255,255,.08);--sce-text:#f8f8f8;--sce-dim:rgba(255,255,255,.5);--sce-hover:rgba(255,255,255,.06);
+      --sce-red:#d7313c;--sce-accent:#c22934;--sce-green:#82c043;--sce-gold:#feb601;--sce-blue:#69a8e0;--sce-pink:#fa5365;
+      --sce-shadow:0 20px 30px rgba(0,0,0,.3)}
+    html.sce-light{--sce-bg:#fff;--sce-bar:#f1f1f1;--sce-raise:#e4e4e4;--sce-raise-h:#d6d6d6;--sce-menu:#fff;
+      --sce-line:rgba(0,0,0,.1);--sce-text:#101010;--sce-dim:rgba(0,0,0,.55);--sce-hover:rgba(0,0,0,.05);
+      --sce-green:#61922f;--sce-gold:#a87400;--sce-shadow:0 12px 30px rgba(0,0,0,.18)}
+
+    .sce-ico{width:16px;height:16px;flex:none;display:block;fill:currentColor}
+    .sce-dot{width:8px;height:8px;border-radius:50%;flex:none;background:#9aa1af}
+    .sce-good{background:var(--sce-green)}.sce-warn{background:var(--sce-gold)}.sce-bad{background:var(--sce-pink)}.sce-idle{background:#9aa1af}
+    @keyframes sce-blink{50%{opacity:.35}}
     @keyframes sce-feedin{from{opacity:0}to{opacity:1}}
-    .sce-btn{display:inline-flex;align-items:center;gap:6px;height:32px;padding:0 10px;margin:0 4px;border:0;
-      border-radius:16px;background:transparent;color:inherit;font:inherit;font-weight:600;cursor:pointer;
-      white-space:nowrap;align-self:center;flex:none;line-height:1}
-    .sce-btn:hover{background:rgba(128,128,128,.2)}
+
+    /* a room moving on its card, while the pointer rests on it (never on touch) */
+    .sce-hoverfeed{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;z-index:0;
+      background:#000;border-radius:inherit;pointer-events:none;animation:sce-feedin .25s ease-out}
+
+    /* header: drawn as one of the site's own icon buttons (44 x 54, 16px icon) */
+    .sce-hbtn{display:flex;align-items:center;justify-content:center;gap:6px;flex:none;position:relative;box-sizing:border-box;
+      height:54px;min-width:44px;padding:0 14px;margin:0;border:0;background:none;color:rgba(255,255,255,.8);
+      font:inherit;font-size:12px;font-weight:500;line-height:1;white-space:nowrap;cursor:pointer;-webkit-tap-highlight-color:transparent}
+    .sce-hbtn:hover{color:#fff}
+    .sce-hbtn:focus-visible,.sce-rbtn:focus-visible,.sce-find button:focus-visible{outline:2px solid currentColor;outline-offset:-3px}
+    .sce-hbtn small{font-size:12px;font-weight:500;opacity:.85}
+    .sce-hbtn small:empty{display:none}
+    .sce-hbtn.sce-over::after{content:"";position:absolute;top:14px;left:50%;margin-left:5px;width:7px;height:7px;border-radius:50%;background:var(--sce-gold)}
+    .sce-hbtn--sub{display:none;height:42px;width:44px;padding:0;color:inherit;opacity:.65}
+    .sce-hbtn--sub:hover{color:inherit;opacity:1}
+    .sce-hbtn--flow{display:flex;width:44px;height:44px;padding:0;margin-left:auto;color:inherit}
+    .sce-hbtn--flow small{display:none}
+    .sce-hbtn--sub small{display:none}
+    @media (max-width:1279px){.sce-hbtn small{display:none}}
+    @media (max-width:479px){.sce-hbtn--top{display:none}.sce-hbtn--sub{display:flex}}
+
+    /* "Find", shaped like the site's "Top Models" link beside it */
+    .sce-find{display:flex;flex:none}
+    .sce-find button{display:flex;align-items:center;gap:8px;height:54px;padding:0 18px;margin:0;border:0;background:none;
+      color:rgba(255,255,255,.8);font:inherit;font-size:14px;cursor:pointer;white-space:nowrap}
+    .sce-find button:hover{color:#fff}
+    @media (max-width:1439px){.sce-find span{display:none}}
+    @media (max-width:1023px){.sce-find{display:none}}
+
+    /* the room button: the site's grey pill (as its favourites pill), 38px */
+    .sce-rbtn{display:inline-flex;align-items:center;gap:8px;flex:none;align-self:center;position:relative;box-sizing:border-box;
+      height:38px;max-width:100%;padding:0 12px 0 11px;margin:0;border:0;border-radius:90px;background:var(--sce-raise);
+      color:var(--sce-text);font:inherit;font-size:14px;font-weight:500;line-height:1;white-space:nowrap;cursor:pointer;
+      -webkit-tap-highlight-color:transparent;transition:background-color .12s}
+    .sce-rbtn:hover,.sce-rbtn[aria-expanded="true"]{background:var(--sce-raise-h)}
+    .sce-rbtn .sce-ico{width:18px;height:18px;opacity:.9}
+    .sce-rbtn-label{opacity:.8;overflow:hidden;text-overflow:ellipsis;font-variant-numeric:tabular-nums}
+    .sce-rbtn-label:empty{display:none}
+    .sce-rbtn .sce-dot{position:absolute;left:24px;top:8px;box-shadow:0 0 0 2px var(--sce-raise)}
+    .sce-rbtn .sce-dot.sce-idle{display:none}
+    .sce-rbtn-rec{display:none;font-size:11px;font-weight:700;letter-spacing:.04em;color:var(--sce-dim)}
+    .sce-rbtn-recdot{display:none;flex:none;width:8px;height:8px;margin-right:-3px;border-radius:50%;background:var(--sce-dim)}
+    .sce-rbtn.sce-added .sce-rbtn-rec,.sce-rbtn.sce-recording .sce-rbtn-rec{display:inline}
+    .sce-rbtn.sce-added .sce-rbtn-recdot,.sce-rbtn.sce-recording .sce-rbtn-recdot{display:block}
+    .sce-rbtn.sce-recording .sce-rbtn-rec{color:var(--sce-pink)}
+    .sce-rbtn.sce-recording .sce-rbtn-recdot{background:var(--sce-pink);animation:sce-blink 1.2s infinite}
+    .sce-rbtn.sce-inshow .sce-rbtn-label{opacity:1;color:var(--sce-pink);font-weight:700}
+    .sce-rbtn.sce-low .sce-rbtn-label{color:var(--sce-gold);animation:sce-blink 1.6s infinite}
+    /* no room for the words (measured, see fitRoom): the icon and its two
+       dots say it — health top right, recording bottom right */
+    .sce-rbtn[data-compact]{width:40px;min-width:40px;padding:0;justify-content:center}
+    .sce-rbtn[data-compact] .sce-rbtn-label,.sce-rbtn[data-compact] .sce-rbtn-rec{display:none}
+    .sce-rbtn[data-compact] .sce-dot{left:auto;right:6px;top:6px}
+    .sce-rbtn[data-compact] .sce-rbtn-recdot{position:absolute;right:6px;bottom:6px;margin:0;box-shadow:0 0 0 2px var(--sce-raise)}
+    .sce-rbtn[data-compact].sce-inshow{box-shadow:inset 0 0 0 2px var(--sce-pink)}
+    .sce-rbtn[data-compact].sce-low{box-shadow:inset 0 0 0 2px var(--sce-gold)}
+    @media (max-width:1023px),(pointer:coarse){.sce-rbtn{height:40px}}
+    @media (max-width:479px){.sce-rbtn{height:40px;background:rgba(0,0,0,.5)}
+      .sce-rbtn .sce-dot,.sce-rbtn[data-compact] .sce-rbtn-recdot{box-shadow:none}}
+    @media (prefers-reduced-motion:reduce){.sce-rbtn *,.sce-strip *{animation:none!important}}
+
+    /* the money line: a second line of the room bar, in the flow, in the site's
+       small grey type. On small screens it only shows while a show is running. */
+    .sce-strip{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 16px;align-self:stretch;box-sizing:border-box;
+      min-height:0;padding:0 14px 10px;margin:-2px 0 0;border:0;background:none;color:var(--sce-dim);
+      font:inherit;font-size:12px;line-height:16px;text-align:left;cursor:pointer;-webkit-tap-highlight-color:transparent}
+    .sce-strip:hover{color:var(--sce-text)}
+    .sce-strip:empty{display:none}
+    .sce-stat{white-space:nowrap}
+    .sce-stat b{color:var(--sce-text);font-weight:600;font-variant-numeric:tabular-nums;margin-left:5px}
+    .sce-stat-room b{color:var(--sce-gold)}
+    .sce-stat-cut b{color:var(--sce-green)}
+    .sce-stat-show,.sce-stat-show b{color:var(--sce-pink)}
+    .sce-stat-away b,.sce-stat-warn b{color:var(--sce-gold)}
+    .sce-strip.sce-low .sce-stat-warn{animation:sce-blink 1.6s infinite}
+    @media (max-width:1023px){.sce-strip:not(.sce-strip--live):not(.sce-strip--menu){display:none}.sce-strip{min-height:40px;align-items:center;padding:0 12px 6px}}
+    .sce-strip.sce-strip--menu::before{content:"SC Enhancer ▾";color:var(--sce-text);font-weight:600}
+    .sce-rbtn[data-out]{display:none!important}
+
+    /* the room menu: one sheet for everything secondary. Opened by the room
+       button, closed by a tap anywhere else; on phones it is a bottom sheet. */
+    .sce-menu-back{position:fixed;inset:0;z-index:2147483000;background:transparent}
+    .sce-menu{position:fixed;z-index:2147483001;box-sizing:border-box;width:304px;max-width:calc(100vw - 16px);overflow:auto;
+      overscroll-behavior:contain;padding:6px;border-radius:12px;background:var(--sce-menu);color:var(--sce-text);
+      box-shadow:var(--sce-shadow),0 0 0 1px var(--sce-line);font:inherit;font-size:13px;line-height:1.35;text-align:left;
+      scrollbar-width:thin;outline:0}
+    .sce-menu *{box-sizing:border-box}
+    .sce-menu button{font:inherit;color:inherit;cursor:pointer;-webkit-tap-highlight-color:transparent}
+    .sce-menu button:focus-visible{outline:2px solid var(--sce-blue);outline-offset:-2px}
+    .sce-menu-head{display:flex;align-items:center;gap:8px;padding:4px 4px 4px 10px;min-height:40px}
+    .sce-menu-head b{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:14px;font-weight:600}
+    .sce-menu-x{width:40px;height:40px;flex:none;border:0;border-radius:50%;background:none;font-size:20px;line-height:1;opacity:.6}
+    .sce-menu-x:hover{background:var(--sce-hover);opacity:1}
+    .sce-mh{padding:12px 10px 4px;font-size:11px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;color:var(--sce-dim)}
+    .sce-mi{display:flex;align-items:center;gap:10px;width:100%;min-height:40px;padding:6px 10px;border:0;border-radius:8px;
+      background:none;text-align:left}
+    .sce-mi:hover{background:var(--sce-hover)}
+    .sce-mi-t{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px}
+    .sce-mi-t>span{overflow:hidden;text-overflow:ellipsis}
+    .sce-mi small{color:var(--sce-dim);font-size:11.5px;line-height:1.3}
+    .sce-mi-v{flex:none;color:var(--sce-dim);font-variant-numeric:tabular-nums}
+    .sce-mi.sce-danger .sce-mi-t>span{color:var(--sce-pink)}
+    .sce-sw{flex:none;width:38px;height:22px;padding:3px;border-radius:20px;background:#1c1d1e;transition:background-color .2s}
+    .sce-sw::after{content:"";display:block;width:16px;height:16px;border-radius:50%;background:#717171;transition:transform .2s,background-color .2s}
+    html.sce-light .sce-sw{background:#c9c9c9}html.sce-light .sce-sw::after{background:#fff}
+    .sce-mi[aria-checked="true"] .sce-sw{background:#97c02e}
+    .sce-mi[aria-checked="true"] .sce-sw::after{transform:translateX(16px);background:#2f2f2f}
+    .sce-seg{display:flex;flex-wrap:wrap;gap:6px;padding:4px 10px 8px}
+    .sce-seg button{flex:1 1 auto;min-height:36px;padding:0 12px;border:0;border-radius:8px;background:var(--sce-raise);
+      font-size:13px;font-weight:500;white-space:nowrap}
+    .sce-seg button:hover{background:var(--sce-raise-h)}
+    .sce-seg button[aria-pressed="true"]{background:var(--sce-text);color:var(--sce-menu)}
+    .sce-kv{margin:2px 10px 8px;padding:8px 10px;border-radius:8px;background:var(--sce-hover);font-size:12px;font-variant-numeric:tabular-nums}
+    .sce-kv div{display:flex;justify-content:space-between;gap:16px;padding:1px 0}
+    .sce-kv span:first-child{color:var(--sce-dim)}
+    .sce-adjust{margin:0 10px 8px;padding:8px 10px;border-radius:8px;background:var(--sce-hover)}
+    .sce-adjust label{display:flex;align-items:center;justify-content:space-between;gap:10px;min-height:32px;font-size:12px}
+    .sce-adjust input{flex:1;max-width:160px;min-width:0;accent-color:var(--sce-green)}
+    .sce-adjust button{min-height:32px;padding:0 12px;margin-top:4px;border:0;border-radius:8px;background:var(--sce-raise)}
+    .sce-showbox{margin:2px 4px 6px;padding:10px 12px;border-radius:8px;background:var(--sce-hover);border-left:3px solid var(--sce-pink);
+      font-variant-numeric:tabular-nums}
+    .sce-showbox.sce-low{border-left-color:var(--sce-gold)}
+    .sce-priv-head{font-size:11px;letter-spacing:.04em;text-transform:uppercase;color:var(--sce-pink);font-weight:700}
+    .sce-priv-time{font-size:26px;font-weight:700;line-height:1.1;margin:2px 0 6px}
+    .sce-priv-row{display:flex;justify-content:space-between;gap:14px;padding:1px 0;font-size:12.5px}
+    .sce-priv-row span{color:var(--sce-dim)}
+    .sce-priv-row b{font-weight:600}
+    .sce-priv-cost b{color:var(--sce-pink)}.sce-priv-her b{color:var(--sce-green)}.sce-priv-warn b{color:var(--sce-gold)}
+    .sce-menu-note{margin:2px 10px 6px;padding:8px 10px;border-radius:8px;background:rgba(215,49,60,.18);font-size:12px}
+    @media (max-width:479px){
+      .sce-menu{left:8px!important;right:8px!important;top:auto!important;bottom:calc(8px + env(safe-area-inset-bottom,0px))!important;
+        width:auto;max-width:none;max-height:min(76vh,calc(100vh - 70px))!important;border-radius:16px;padding:8px}
+      .sce-menu-back{background:rgba(0,0,0,.5)}
+      .sce-mi{min-height:44px}.sce-seg button{min-height:40px}.sce-adjust label{min-height:40px}.sce-adjust button{min-height:40px}}
+    @media (pointer:coarse){.sce-mi{min-height:44px}.sce-seg button{min-height:40px}}
+
+    /* our two tabs in the chat's tab bar: the site's own tab classes do the
+       layout (48px row on wide screens, a 52px icon rail on phones) */
+    .sce-tab{flex:0 0 auto;min-width:0;-webkit-tap-highlight-color:transparent}
+    .sce-tab .sce-ico{width:18px;height:18px;margin-right:8px}
+    .sce-tab .model-chat-nav-item-label{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    .sce-tab .sce-tab-count{margin-left:6px;font-size:12px;font-variant-numeric:tabular-nums;white-space:nowrap}
+    .sce-tab .sce-tab-count:empty{display:none}
+    .sce-tab.sce-on{color:var(--sce-text)!important;box-shadow:inset 0 -2px var(--sce-accent)}
+    .sce-tab.sce-rec-live{color:var(--sce-pink)!important}
+    .sce-tab.sce-rec-live .sce-ico{animation:sce-blink 1.4s ease-in-out infinite}
+    [data-sce-tabs] .sce-tab{padding:0 12px!important;margin-left:4px!important}
+    [data-sce-tabs] .sce-tab .model-chat-nav-item-label{display:none}
+    [data-sce-tabs] .sce-tab .sce-ico{margin-right:0}
+    [data-sce-tabs="tighter"] .sce-tab .sce-tab-count,[data-sce-tabs="one"] .sce-tab .sce-tab-count{display:none}
+    [data-sce-tabs="one"] .sce-rec-tab,[data-sce-tabs="none"] .sce-tab:not(.sce-menu-tab){display:none!important}
+    [data-sce-rail="one"] .sce-rec-tab,[data-sce-rail="none"] .sce-tab:not(.sce-menu-tab),[data-sce-rail="gone"] .sce-tab{display:none!important}
+    @media (max-width:1023px){
+      .sce-tab .sce-ico{width:20px;height:20px;margin:0}
+      .sce-tab .sce-tab-count{margin:5px 0 0;font-size:10px;line-height:10px;max-width:48px;overflow:hidden}
+      .sce-tab.sce-on{box-shadow:inset 2px 0 var(--sce-accent)}}
+    @media (prefers-reduced-motion:reduce){.sce-tab.sce-rec-live .sce-ico{animation:none}}
+
+    /* small quiet buttons inside the site's own headings (Media, Clean up) */
+    .sce-btn{display:inline-flex;align-items:center;gap:6px;flex:none;align-self:center;box-sizing:border-box;height:32px;padding:0 12px;
+      margin:0 4px;border:0;border-radius:90px;background:var(--sce-raise);color:inherit;font:inherit;font-size:13px;font-weight:500;
+      line-height:1;white-space:nowrap;cursor:pointer;-webkit-tap-highlight-color:transparent}
+    .sce-btn:hover{background:var(--sce-raise-h)}
     .sce-btn:focus-visible{outline:2px solid currentColor;outline-offset:1px}
-    .sce-btn svg{width:16px;height:16px;fill:currentColor;flex:none}
-    .sce-btn small{font-size:.85em;font-weight:500;opacity:.7}
-    .sce-btn.sce-over{color:#ff7070}
-    .sce-btn.sce-sm{height:26px;padding:0 8px;font-size:12px;border-radius:13px}
-    .model-chat-nav-item-wrapper .sce-media{height:22px;padding:0 7px;margin:0 0 0 6px;font-size:11px;background:rgba(128,128,128,.22)}
-    .model-chat-nav-item-wrapper .sce-media:hover{background:rgba(128,128,128,.4)}
-    .sce-btn .sce-led{width:7px;height:7px;border-radius:50%;background:#9aa1af}
-    .sce-btn.sce-on .sce-led{background:#5fd08a}
-    .sce-stats{height:36px;padding:0 6px;gap:14px;border-radius:18px;border:1px solid rgba(128,128,128,.25)}
-    .sce-stat{display:inline-flex;flex-direction:column;align-items:flex-start;line-height:1.1;padding:0 6px}
-    .sce-stat b{font-weight:700;font-size:13px}
-    .sce-stat small{font-size:10px;opacity:.65;text-transform:uppercase;letter-spacing:.04em}
-    .sce-stat-room b{color:#f2b63c}
-    .sce-stat-cut b{color:#5fd08a}
-    .sce-stat-show b{color:#ff6b7a;font-variant-numeric:tabular-nums}
-    .sce-stats.sce-live-show{border-color:rgba(224,38,60,.6);box-shadow:0 0 0 1px rgba(224,38,60,.25)}
-    .sce-priv{position:absolute;left:12px;top:12px;z-index:30;min-width:184px;padding:10px 12px;border-radius:12px;
-      background:rgba(10,10,12,.82);backdrop-filter:blur(6px);border:1px solid rgba(224,38,60,.5);color:#f2f2f2;
-      font:13px/1.35 system-ui,sans-serif;font-variant-numeric:tabular-nums;pointer-events:none;box-shadow:0 8px 26px rgba(0,0,0,.45)}
-    .sce-priv-head{font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:#ff8f9a;font-weight:700}
-    .sce-priv-time{font-size:30px;font-weight:800;line-height:1.05;margin:2px 0 6px}
-    .sce-priv-row{display:flex;justify-content:space-between;gap:14px;padding:1px 0}
-    .sce-priv-row span{opacity:.66}
-    .sce-priv-row b{font-weight:700}
-    .sce-priv-cost b{color:#ff6b7a}
-    .sce-priv-her b{color:#5fd08a}
-    .sce-priv-warn b{color:#f2b63c}
-    .sce-priv-low{border-color:#f2b63c;animation:sce-blink 1.6s infinite}
-    @media (prefers-reduced-motion:reduce){.sce-priv-low{animation:none}}
+    .sce-btn small{font-size:12px;font-weight:500;opacity:.7}
+    @media (max-width:1023px),(pointer:coarse){.sce-btn{height:40px;padding:0 14px}}
+
     .sce-tr{display:block;margin-top:2px;opacity:.82;font-style:italic;font-size:.95em}
     .sce-tr::before{content:"↳ ";opacity:.6;font-style:normal}
-    .sce-stat-away b{color:#f2b63c;font-variant-numeric:tabular-nums}
-    .sce-stats.sce-away-show{border-color:rgba(242,182,60,.5)}
-    .sce-rec{border:1px solid rgba(128,128,128,.35);height:36px;border-radius:18px;padding:0 12px}
-    .sce-rec.sce-on{border-color:#e0263c;color:#fff}
-    .sce-rec.sce-on .sce-led{background:#e0263c;box-shadow:0 0 0 3px rgba(224,38,60,.25);animation:sce-blink 1.2s infinite}
-    .sce-rec.sce-over{color:inherit}
-    .sce-rec.sce-over .sce-led{background:#f2b63c}
-    .sce-rec.sce-on{animation:sce-rec-glow 1.2s infinite}
-    @keyframes sce-rec-glow{0%,100%{box-shadow:0 0 0 0 rgba(224,38,60,.0)}50%{box-shadow:0 0 0 4px rgba(224,38,60,.35)}}
-    @keyframes sce-blink{50%{opacity:.35}}
-    .sce-rec-menu{position:absolute;left:0;top:calc(100% + 6px);z-index:40;min-width:250px;padding:6px;border-radius:12px;
-      background:#1c1c1e;border:1px solid rgba(255,255,255,.1);box-shadow:0 12px 40px rgba(0,0,0,.6);
-      font:13px/1.3 system-ui,-apple-system,"Segoe UI",sans-serif;color:#f2f2f2;display:flex;flex-direction:column;gap:2px}
-    .sce-rec-title{padding:6px 10px 8px;font-size:11px;color:#9a9a9f;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-    .sce-rec-item{display:flex;flex-direction:column;align-items:flex-start;gap:1px;width:100%;padding:8px 10px;border:0;border-radius:8px;
-      background:transparent;color:inherit;font:inherit;text-align:left;cursor:pointer}
-    .sce-rec-item:hover{background:rgba(255,255,255,.08)}
-    .sce-rec-item small{font-size:11px;color:#9a9a9f}
-    .sce-rec-item.sce-rec-rm{color:#ff8a8a}
-    @media (prefers-reduced-motion:reduce){.sce-rec.sce-on{animation:none}}
-    @media (prefers-reduced-motion:reduce){.sce-rec.sce-on .sce-led{animation:none}}
 
-    .sce-hud{position:absolute;top:8px;left:8px;z-index:30;display:flex;flex-direction:column;gap:6px;
-      align-items:flex-start;font:12px/1.35 system-ui,-apple-system,"Segoe UI",sans-serif;color:#fff;
-      font-variant-numeric:tabular-nums;pointer-events:none;text-align:left}
-    .sce-hud>*{pointer-events:auto}
-    .sce-hud.sce-drm .sce-pill{box-shadow:inset 0 0 0 1px rgba(122,165,255,.75)}
-    .sce-hud button{font:inherit;color:#fff;cursor:pointer;border:0}
-    .sce-pill{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:12px;
-      background:rgba(0,0,0,.62);opacity:.5;transition:opacity .15s}
-    .sce-hud:hover .sce-pill,.sce-hud.sce-open .sce-pill,.sce-hud.sce-alert .sce-pill{opacity:1}
-    .sce-dot{width:8px;height:8px;border-radius:50%;flex:none}
-    .sce-good{background:#5fd08a}.sce-warn{background:#f2b63c}.sce-bad{background:#ff6b6b}.sce-idle{background:#9aa1af}
-    .sce-tools{display:none;gap:4px;flex-wrap:wrap;max-width:340px}
-    .sce-hud:hover .sce-tools,.sce-hud.sce-open .sce-tools{display:flex}
-    .sce-tools button{padding:4px 9px;border-radius:10px;background:rgba(0,0,0,.62)}
-    .sce-tools button:hover,.sce-pill:hover{background:rgba(0,0,0,.85)}
-    .sce-hud button:focus-visible{outline:2px solid #fff;outline-offset:1px}
-    .sce-stats,.sce-adjust{display:none;background:rgba(0,0,0,.74);border-radius:10px;padding:8px 10px;min-width:220px}
-    .sce-hud.sce-open .sce-stats{display:block}
-    .sce-hud.sce-adjusting .sce-adjust{display:block}
-    .sce-stats div{display:flex;justify-content:space-between;gap:18px}
-    .sce-stats span:first-child{opacity:.7}
-    .sce-adjust label{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:2px 0}
-    .sce-adjust input{width:120px}
-    @media (prefers-reduced-motion:reduce){.sce-pill{transition:none}}
-
-    .sce-aud{margin:14px 16px 20px;padding-top:12px;border-top:1px solid rgba(128,128,128,.25);font-size:13px;line-height:1.4}
-    .sce-aud-title{font-weight:700;font-size:15px;margin-bottom:8px}
-    .sce-aud-counts{display:flex;flex-wrap:wrap;gap:6px 14px;margin-bottom:10px;opacity:.85}
-    .sce-aud-count b{font-weight:700}
+    .sce-aud{margin:14px 16px 20px;padding-top:12px;border-top:1px solid var(--sce-line);font-size:13px;line-height:1.4}
+    .sce-aud-title{font-weight:600;font-size:14px;margin-bottom:8px}
+    .sce-aud-counts{display:flex;flex-wrap:wrap;gap:6px 14px;margin-bottom:10px;color:var(--sce-dim)}
+    .sce-aud-count b{font-weight:600;color:var(--sce-text)}
     .sce-aud-row{display:flex;align-items:center;gap:8px;padding:5px 0;min-height:28px}
-    .sce-aud-lvl{flex:none;min-width:26px;height:22px;padding:0 5px;border-radius:7px;background:#5b6270;color:#fff;
+    .sce-aud-lvl{flex:none;min-width:26px;height:20px;padding:0 5px;border-radius:4px;background:#5b5b5b;color:#fff;
       font-size:11px;font-weight:700;display:inline-flex;align-items:center;justify-content:center}
     .sce-league-diamond{background:#8a4cff}.sce-league-platinum{background:#3aa0d8}.sce-league-gold{background:#d49a1a}
     .sce-league-silver{background:#8e95a3}.sce-league-bronze{background:#a9663a}
     .sce-aud-name{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
     .sce-aud-tags{display:flex;flex-wrap:wrap;gap:4px;margin-left:auto;justify-content:flex-end}
-    .sce-aud-tag{padding:1px 7px;border-radius:9px;font-size:11px;font-weight:600;background:rgba(128,128,128,.22)}
-    .sce-aud-tag.u{background:rgba(242,182,60,.25)}.sce-aud-tag.g{background:rgba(95,208,138,.25)}
-    .sce-aud-tag.f{background:rgba(226,85,125,.3)}.sce-aud-tag.k{background:rgba(58,160,216,.3)}.sce-aud-tag.t{background:rgba(242,182,60,.35)}
-    .sce-aud-note{margin-top:10px;opacity:.6;font-size:12px}
+    .sce-aud-tag{padding:2px 7px;border-radius:4px;font-size:11px;font-weight:600;background:var(--sce-hover)}
+    .sce-aud-tag.u{background:rgba(254,182,1,.22)}.sce-aud-tag.g{background:rgba(130,192,67,.22)}
+    .sce-aud-tag.f{background:rgba(250,83,101,.26)}.sce-aud-tag.k{background:rgba(105,168,224,.26)}.sce-aud-tag.t{background:rgba(254,182,1,.3)}
+    .sce-aud-note{margin-top:10px;color:var(--sce-dim);font-size:12px}
+    @media (max-width:479px){.sce-aud{margin:12px 10px 16px}.sce-aud-row{flex-wrap:wrap}}
 
     [data-sce-usd]~.tokens-abbreviation,[data-sce-usd]~.player-tokens-button__tokens-abbreviation{display:none!important}
 
@@ -122,7 +235,56 @@
     html.sce-blur.sce-peek [style*="background-image"]:hover{filter:none!important}
   `;
 
-  const ICON = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 4h6.2a2 2 0 0 0 3.6 0H14V3h-2.2a2 2 0 0 0-3.6 0H2v1Zm0 4.5h2.2a2 2 0 0 0 3.6 0H14v-1H7.8a2 2 0 0 0-3.6 0H2v1ZM2 13h6.2a2 2 0 0 0 3.6 0H14v-1h-2.2a2 2 0 0 0-3.6 0H2v1Z"/></svg>';
+  // Laid over the income / recorder views that performer.js styles (appended
+  // after its rules): the site's surfaces and radii, and room for the tab bar
+  // whichever way it runs — a row on top on wide screens, a rail at the left
+  // on phones.
+  const CSS_AFTER = `
+    .sce-income{--surface:var(--sce-hover);--raise:var(--sce-raise);--line:var(--sce-line);--dim:var(--sce-dim);
+      --accent:var(--sce-accent);--good:var(--sce-green);--warn:var(--sce-gold);--bad:var(--sce-pink);--text:var(--sce-text);
+      top:var(--sce-nav-t,48px);left:var(--sce-nav-l,0px);z-index:2;font-family:inherit;border-radius:0 0 12px 12px}
+    .sce-income .card,.sce-income .stat{border-radius:8px}
+    .sce-income .share,.sce-income .field,.sce-income .btn{border-radius:8px}
+    .sce-income .btn{border-radius:90px;border-color:transparent}
+    .sce-income .btn.primary{background:var(--sce-green);border-color:var(--sce-green);color:#fff}
+    .sce-income .pill{border-radius:4px}
+    .sce-tab.sce-on .model-chat-nav-item-label{font-weight:400}
+
+    /* tags on the site's model cards: one more badge in its own badge row
+       (20px, 4px corners, on the site's rgba(0,0,0,.7)) */
+    .sce-badge,.sce-badge.sce-rec-badge,.sce-badge.sce-drm-badge{position:static;display:inline-flex;align-items:center;justify-content:center;
+      gap:3px;flex-shrink:0;box-sizing:border-box;height:20px;padding:0 5px;margin:0 0 0 4px;border:0;border-radius:4px;
+      background:rgba(0,0,0,.7);color:#f8f8f8;font:inherit;font-size:10px;font-weight:700;letter-spacing:.3px;line-height:1;
+      white-space:nowrap;pointer-events:none;animation:none;box-shadow:none;z-index:auto}
+    .sce-badge:first-child{margin-left:0}
+    .sce-badge svg{width:10px;height:10px;fill:currentColor}
+    .sce-badge.sce-drm-badge{width:20px;padding:0}
+    .sce-rec-badge::before{content:"";width:6px;height:6px;border-radius:50%;background:#9aa1af}
+    .sce-badge.sce-rec-badge.on{background:var(--sce-red)}
+    .sce-rec-badge.on::before{background:#fff;animation:sce-blink 1.4s ease-in-out infinite}
+    .sce-badge.sce-badge--float{position:absolute;left:4px;top:4px;z-index:1;margin:0}
+    .sce-badge.sce-badge--float.sce-drm-badge{left:auto;right:4px}
+    :where([data-sce-host]){position:relative}
+    @media (prefers-reduced-motion:reduce){.sce-rec-badge.on::before{animation:none}}
+    @media (max-width:1023px),(pointer:coarse){
+      .sce-income .btn,.sce-income .field{min-height:40px}
+      .sce-income .x{width:40px;height:40px}}
+    @media (max-width:479px){
+      .sce-income .perf{padding:10px}
+      .sce-income .stats{grid-template-columns:1fr 1fr}
+      .sce-income th,.sce-income td{padding:5px 4px}}
+  `;
+
+  const svg = (d, box) => `<svg class="sce-ico" viewBox="0 0 ${box || 16} ${box || 16}" aria-hidden="true"><path d="${d}"/></svg>`;
+  // three sliders: the extension's own mark
+  const ICON = svg('M2 4h6.2a2 2 0 0 0 3.6 0H14V3h-2.2a2 2 0 0 0-3.6 0H2v1Zm0 4.5h2.2a2 2 0 0 0 3.6 0H14v-1H7.8a2 2 0 0 0-3.6 0H2v1ZM2 13h6.2a2 2 0 0 0 3.6 0H14v-1h-2.2a2 2 0 0 0-3.6 0H2v1Z');
+  const ICON_FIND = svg('M6.5 1a5.5 5.5 0 0 1 4.38 8.82l3.65 3.65-1.06 1.06-3.65-3.65A5.5 5.5 0 1 1 6.5 1Zm0 1.5a4 4 0 1 0 0 8 4 4 0 0 0 0-8Z');
+  // a coin with a dollar sign
+  const ICON_INCOME = svg('M10 1.5a8.5 8.5 0 1 1 0 17 8.5 8.5 0 0 1 0-17Zm0 1.6a6.9 6.9 0 1 0 0 13.8 6.9 6.9 0 0 0 0-13.8Zm.7 1.9v1.1c1.2.2 2.1.9 2.4 2l-1.5.5c-.2-.7-.8-1.1-1.6-1.1-.9 0-1.5.4-1.5 1 0 .6.5.9 1.8 1.2 1.9.4 3 1.1 3 2.700 0 1.3-1 2.300-2.600 2.500V15H9.300v-1.100c-1.400-.200-2.400-1-2.700-2.300l1.500-.5c.2.900.9 1.400 1.900 1.400 1 0 1.600-.4 1.600-1.100 0-.6-.5-.9-1.900-1.200-1.800-.4-2.800-1.100-2.800-2.600 0-1.300 1-2.200 2.400-2.400V5h1.400Z', 20);
+  // a record dot in a ring
+  const ICON_REC = svg('M10 1.5a8.5 8.5 0 1 1 0 17 8.5 8.5 0 0 1 0-17Zm0 1.6a6.9 6.9 0 1 0 0 13.8 6.9 6.9 0 0 0 0-13.8Zm0 3.200a3.700 3.700 0 1 1 0 7.400 3.700 3.700 0 0 1 0-7.400Z', 20);
+  const ICON_MEDIA = svg('M2.500 2h11A1.500 1.500 0 0 1 15 3.500v9a1.500 1.500 0 0 1-1.500 1.500h-11A1.500 1.500 0 0 1 1 12.500v-9A1.500 1.500 0 0 1 2.500 2Zm0 1.300a.2.2 0 0 0-.2.2v7.100l2.900-2.900a1 1 0 0 1 1.400 0l2.200 2.200 1.100-1.100a1 1 0 0 1 1.400 0l2.400 2.400V3.500a.2.2 0 0 0-.2-.2h-11Zm8 1.700a1.300 1.300 0 1 1 0 2.600 1.300 1.300 0 0 1 0-2.600Z');
+  const ICON_LOCK = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1a3.500 3.500 0 0 1 3.500 3.500V6h.5a1.500 1.500 0 0 1 1.500 1.500v6A1.500 1.500 0 0 1 12 15H4a1.500 1.500 0 0 1-1.500-1.500v-6A1.500 1.500 0 0 1 4 6h.5V4.500A3.500 3.500 0 0 1 8 1Zm0 1.500a2 2 0 0 0-2 2V6h4V4.500a2 2 0 0 0-2-2Z"/></svg>';
 
   function el(tag, cls, text) {
     const e = document.createElement(tag);
@@ -137,50 +299,112 @@
     b.addEventListener('click', e => { e.preventDefault(); e.stopPropagation(); onClick(e); });
     return b;
   }
+  const setText = (node, text) => { if (node && node.textContent !== text) node.textContent = text; };
+  const visible = n => !!(n && n.isConnected && n.getClientRects().length);
+  // a pointer that can rest on things: hover previews are for those only
+  const canHover = () => { try { return matchMedia('(hover:hover) and (pointer:fine)').matches; } catch (e) { return true; } };
 
   const I = (SCE.inline = { anchored: false });
 
-  // ---------- header button ----------
-  let headerBtn, headerSpent;
-  function ensureHeader() {
-    if (headerBtn && headerBtn.isConnected && headerBtn.parentElement && headerBtn.parentElement.isConnected) return true;
-    const nav = document.querySelector('.header-top .nav-right, .header-top-without-adult__nav-right, .nav-right');
-    if (!nav) return false;
-    headerBtn = button('sce-btn sce-header', '', () => SCE.ui.toggle(), 'SC Enhancer (Alt+S)');
-    headerBtn.innerHTML = ICON; // static markup defined above
-    headerBtn.append(el('span', '', 'Enhancer'));
-    headerSpent = el('small');
-    headerBtn.append(headerSpent);
-    headerBtn.setAttribute('aria-label', 'Open SC Enhancer');
-    nav.prepend(headerBtn);
-    paintHeader();
-    return true;
+  // ---------- the page's own theme ----------
+  // The token set above is the site's dark one. When the page behind is light,
+  // the light set is switched in, so our surfaces follow whichever it is.
+  function probeTheme() {
+    let light = false;
+    try {
+      const probe = document.querySelector('.model-chat, .header-sub, #body, main') || document.body;
+      let c = '';
+      for (let n = probe; n && !c; n = n.parentElement) {
+        const bg = getComputedStyle(n).backgroundColor;
+        if (bg && bg !== 'transparent' && !/rgba\(\d+, \d+, \d+, 0\)/.test(bg)) c = bg;
+      }
+      const m = /(\d+),\s*(\d+),\s*(\d+)/.exec(c || '');
+      if (m) light = (0.299 * m[1] + 0.587 * m[2] + 0.114 * m[3]) > 150;
+    } catch (e) {}
+    document.documentElement.classList.toggle('sce-light', light);
   }
+
+  // ---------- header button ----------
+  // One icon button, shaped like the site's own header icons. The top bar has
+  // no room left on a phone, so there the same button sits in the bar under it
+  // (which scrolls sideways and gives up the width without losing anything).
+  let headerBtn, headerSpent, subBtn;
+  function makeHeaderBtn(cls) {
+    const b = button('sce-hbtn ' + cls, '', () => SCE.ui.toggle(), 'SC Enhancer (Alt+S)');
+    b.innerHTML = ICON; // static markup defined above
+    b.setAttribute('aria-label', 'Open SC Enhancer');
+    return b;
+  }
+  function ensureHeader() {
+    if (!headerBtn || !headerBtn.isConnected) {
+      const nav = document.querySelector('.header-top .nav-right, .header-top-without-adult__nav-right');
+      if (nav) {
+        headerBtn = makeHeaderBtn('sce-hbtn--top');
+        headerSpent = el('small');
+        headerBtn.append(headerSpent);
+        nav.prepend(headerBtn);
+      }
+    }
+    if (!subBtn || !subBtn.isConnected) {
+      // inside the bar's own row, just before its right-hand group
+      const bar = document.querySelector('.header-sub .container') || document.querySelector('.header-sub');
+      const right = bar && bar.querySelector(':scope > .nav-right');
+      if (bar) {
+        subBtn = makeHeaderBtn('sce-hbtn--sub');
+        if (right) right.before(subBtn); else bar.append(subBtn);
+      }
+    }
+    // The panel has no button of its own any more: this is the only way in by
+    // touch. Should neither of the site's bars take ours (a layout we have not
+    // seen), one goes at the end of whatever header the page has — in its flow,
+    // never floating — and leaves again once a proper place turns up.
+    const placed = visible(headerBtn) || visible(subBtn);
+    if (placed) { if (flowBtn) { flowBtn.remove(); flowBtn = null; } }
+    else if (document.body && (!flowBtn || !flowBtn.isConnected)) {
+      const host = [...document.querySelectorAll('header, .header, .header-top, [class*="Header"]')]
+        .find(h => !isOurs(h) && h.getClientRects().length && h.getBoundingClientRect().width > 200);
+      flowBtn = makeHeaderBtn('sce-hbtn--flow');
+      if (host) host.append(flowBtn); else document.body.prepend(flowBtn);
+    }
+    paintHeader();
+    return placed || visible(flowBtn);
+  }
+  let flowBtn;
   function paintHeader() {
-    if (!headerBtn) return;
     const c = SCE.counter;
     const spent = c.spentTips + c.spentOther;
-    headerSpent.textContent = spent > 0 ? `−${SCE.fmt.amt(spent)}` : '';
-    headerBtn.classList.toggle('sce-over', !!SCE.overBudget && SCE.overBudget());
+    const over = !!SCE.overBudget && SCE.overBudget();
+    if (headerSpent) setText(headerSpent, spent > 0 ? `−${SCE.fmt.amt(spent)}` : '');
+    for (const b of [headerBtn, subBtn, flowBtn]) {
+      if (!b) continue;
+      b.classList.toggle('sce-over', over);
+      const title = 'SC Enhancer (Alt+S)' + (spent > 0 ? ` · spent ${SCE.fmt.amt(spent)}` : '') + (over ? ' · over your budget' : '');
+      if (b.title !== title) b.title = title;
+    }
   }
 
   // ---------- header nav: Find models ----------
-  // Sits with the site's own left-hand links (live counter, Top Model).
+  // Sits with the site's own left-hand links (live counter, Top Models), and
+  // leaves with them when the bar gets narrow; the room menu has it as well.
   let findBtn;
+  const openFind = e => (e && (e.shiftKey || e.ctrlKey || e.metaKey)) ? SCE.openFinderTab() : SCE.ui.openFinder();
   function ensureFind() {
     if (findBtn && findBtn.isConnected && findBtn.parentElement && findBtn.parentElement.isConnected) return;
     const nav = document.querySelector('.header-top .nav-left, .header-top-without-adult__nav-left');
     if (!nav) return;
-    findBtn = button('sce-btn sce-find', '', e => (e.shiftKey || e.ctrlKey || e.metaKey) ? SCE.openFinderTab() : SCE.ui.openFinder(),
-      'Find models: new only, country + age together, live previews. Ctrl+click opens it in its own tab.');
-    findBtn.innerHTML = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6.5 1a5.5 5.5 0 0 1 4.38 8.82l3.65 3.65-1.06 1.06-3.65-3.65A5.5 5.5 0 1 1 6.5 1Zm0 1.5a4 4 0 1 0 0 8 4 4 0 0 0 0-8Z"/></svg>';
-    findBtn.append(el('span', '', 'Find'));
+    findBtn = el('div', 'sce-find');
+    const b = button('', '', openFind, 'Find models: new only, country + age together, live previews. Ctrl+click opens it in its own tab.');
+    b.innerHTML = ICON_FIND;
+    b.append(el('span', '', 'Find'));
+    b.setAttribute('aria-label', 'Find models');
+    findBtn.append(b);
     nav.append(findBtn);
   }
 
   // ---------- a peek at a room from its card ----------
   // Every card the site draws carries the address of the live stream behind it,
   // so resting on one can show it moving. One player, moved from card to card.
+  // Only for a pointer that can hover: a finger never starts one.
   let peekVideo, peekHls, peekCard, peekTimer = 0, peekName = '';
   function peekStop() {
     clearTimeout(peekTimer); peekTimer = 0;
@@ -207,12 +431,14 @@
     if (!src || !SCE.mouflon || !a.isConnected) return;
     // her stream is DRM: our player has no licence, so the peek could not play
     if (SCE.drmSeen && SCE.drmSeen.has(String(name).toLowerCase())) return;
-    const box = a.querySelector('img') ? a : a;
-    if (getComputedStyle(box).position === 'static') box.style.position = 'relative';
+    const box = a;
+    box.dataset.sceHost = 'peek'; // positioned by a zero-weight rule: the site's own positioning always wins
     peekVideo = el('video');
     peekVideo.className = 'sce-hoverfeed';
     peekVideo.muted = true; peekVideo.autoplay = true; peekVideo.playsInline = true;
     peekVideo.setAttribute('playsinline', '');
+    // inside the card's link, so the site's badges and name (its siblings,
+    // drawn after it) stay on top of the moving picture
     box.append(peekVideo);
     peekCard = box; peekName = name;
     // The card still names an old-style ".../master/<id>_240p.m3u8", which the
@@ -240,6 +466,9 @@
   }
   function onPeekOver(ev) {
     if (!SCE.settings.hoverPreview || document.hidden) return;
+    // a touch (or a pen) is not a hover: on phones and tablets the card opens
+    // the room, and a preview would only sit over what was being tapped
+    if ((ev.pointerType && ev.pointerType !== 'mouse') || !canHover()) { if (peekCard) peekStop(); return; }
     const t = ev.target;
     if (!t || t.nodeType !== 1 || isOurs(t)) return;
     const hit = peekNameOf(t);
@@ -314,111 +543,478 @@
     openOurVr();
   }
 
-  // ---------- room controls: StreaMonitor record button ----------
-  // The site leaves .view-cam-controls-wrapper__left empty; our button goes there.
-  let recBtn, vrBtn;
-  function ensureRec() {
-    const slot = document.querySelector('.view-cam-controls-wrapper__left');
-    if (!slot) return;
-    if (!recBtn || !recBtn.isConnected || recBtn.parentElement !== slot) {
-      if (!vrBtn || !vrBtn.isConnected) {
-        vrBtn = button('sce-btn sce-vr', 'VR', () => openOurVr(),
-          'Unwrap her VR picture here and drag to look around');
-        slot.append(vrBtn);
-      }
-      recBtn = button('sce-btn sce-rec', '', () => toggleRecMenu(), 'Record this room with StreaMonitor');
-      recBtn.setAttribute('aria-haspopup', 'menu');
-      recBtn.append(el('span', 'sce-led'), el('span', 'sce-rec-label', 'REC'));
-      slot.append(recBtn);
-    }
-    paintRec();
-  }
-  // The REC menu: asks what to record instead of guessing.
-  let recMenu;
-  function closeRecMenu() { if (recMenu) { recMenu.remove(); recMenu = null; } }
-  function toggleRecMenu() {
-    if (recMenu) return closeRecMenu();
+  // ---------- the room button ----------
+  // The site leaves .view-cam-controls-wrapper__left empty, and on a phone it
+  // is just wide enough for one round button. So there is exactly one: it
+  // shows whether the stream is alive, whether the recorder has her, and the
+  // clock of a show you are in — and it opens the room menu, which holds
+  // everything that used to be spread over the player and the chat.
+  let roomBtn, roomDot, roomLabel, roomRec;
+  const myShow = () => {
+    const s = SCE.counter.show;
+    return s && (!SCE.currentModelId || String(s.modelId) === String(SCE.currentModelId)) ? s : null;
+  };
+  const recState = () => {
     const S = SCE.streamon;
     const model = SCE.modelNames[SCE.currentModelId] || '';
-    const inst = S.instances.find(i => i.base === S.active);
-    if (!inst || !inst.token || !model) { SCE.ui.toggle('rec'); return; }
-    const e = S.entries(model);
-    const item = (label, sub, onClick, cls) => {
-      const b = button('sce-rec-item ' + (cls || ''), '', () => { closeRecMenu(); onClick(); });
-      b.append(el('span', '', label));
-      if (sub) b.append(el('small', '', sub));
-      return b;
+    const e = S && model ? S.entries(model) : {};
+    return { model, e, any: !!(e.SC || e.SCVR), rec: !!((e.SC && e.SC.recording) || (e.SCVR && e.SCVR.recording)) };
+  };
+  const drmNow = () => (SCE.room && SCE.room.drm && SCE.room.drm.on ? SCE.room.drm : null);
+  const streamStats = () => (SCE.settings.videoHud && SCE.video && SCE.video.el && SCE.video.stats) || null;
+  function streamText(st, long) {
+    if (!st) return '';
+    const res = st.height ? `${st.height}p` : '';
+    return [st.state, res, long && st.fps ? `${st.fps} fps` : '', drmNow() ? 'DRM' : ''].filter(Boolean).join(' · ');
+  }
+  function ensureRoom() {
+    const slot = document.querySelector('.view-cam-controls-wrapper__left');
+    if (!slot) {
+      if (roomBtn) { roomBtn.remove(); roomBtn = null; }
+      if (stripEl) { stripEl.remove(); stripEl = null; }
+      closeMenu();
+      return;
+    }
+    if (!roomBtn || !roomBtn.isConnected || roomBtn.parentElement !== slot) {
+      if (roomBtn) roomBtn.remove();
+      roomBtn = button('sce-rbtn', '', () => toggleMenu(), 'SC Enhancer: stream, recorder, player tools');
+      roomBtn.innerHTML = ICON; // static markup defined above
+      roomDot = el('span', 'sce-dot sce-idle');
+      roomLabel = el('span', 'sce-rbtn-label');
+      roomRec = el('span', 'sce-rbtn-rec', 'REC');
+      roomBtn.append(roomDot, roomLabel, el('span', 'sce-rbtn-recdot'), roomRec);
+      roomFit = '';
+      roomBtn.setAttribute('aria-haspopup', 'menu');
+      roomBtn.setAttribute('aria-expanded', String(!!menu));
+      slot.append(roomBtn);
+    }
+    ensureStrip(slot);
+    paintRoom();
+  }
+  function paintRoom() {
+    if (!roomBtn) return;
+    const st = streamStats(), show = myShow(), r = recState(), fmt = SCE.fmt;
+    const tone = 'sce-dot sce-' + (st ? st.tone : 'idle');
+    if (roomDot.className !== tone) roomDot.className = tone;
+    let low = false;
+    if (show) {
+      const rate = show.rate || 0, bal = typeof SCE.counter.balance === 'number' ? SCE.counter.balance : null;
+      low = rate > 0 && bal != null && Math.floor(bal / rate) <= 3;
+    }
+    setText(roomLabel, show ? fmt.clock(SCE.showElapsed()) : streamText(st, false));
+    roomBtn.classList.toggle('sce-inshow', !!show);
+    roomBtn.classList.toggle('sce-low', low);
+    roomBtn.classList.toggle('sce-recording', r.rec);
+    roomBtn.classList.toggle('sce-added', r.any && !r.rec);
+    setText(roomRec, r.rec ? 'REC' : 'Added');
+    const drm = drmNow();
+    const title = [
+      show ? `${fmt.showName(show.type)} running for ${fmt.clock(SCE.showElapsed())}` : '',
+      st ? `Stream: ${streamText(st, true)}` : '',
+      drm ? `DRM-protected${drm.keySystem ? ' (' + drm.keySystem + ')' : ''}: the site plays it, but it cannot be recorded or opened in our own VR player` : '',
+      r.rec ? 'StreaMonitor is recording this room' : r.any ? 'Added on StreaMonitor, not recording right now' : '',
+      'Click for the recorder, player tools and stream details',
+    ].filter(Boolean).join('. ');
+    if (roomBtn.title !== title) { roomBtn.title = title; roomBtn.setAttribute('aria-label', title); }
+    fitRoom();
+  }
+  // The bar belongs to the site's buttons. Ours spells its state out only
+  // while every one of them keeps its place and its size; the moment the row
+  // would run over, it folds to a 40px round button. Measured, not guessed,
+  // and measured again only when the words or the bar's width change.
+  // … and when the bar has no room even for that (a phone, a long favourite
+  // count), ours leaves the bar altogether and the menu opens from one more
+  // icon on the chat's tab rail instead.
+  let roomFit = '', roomOut = false;
+  function fitRoom() {
+    const wrap = roomBtn.closest('.view-cam-controls-wrapper') || roomBtn.parentElement;
+    const key = [roomLabel.textContent.length, roomBtn.className, wrap.clientWidth, window.innerWidth].join('|');
+    if (key === roomFit) return;
+    roomFit = key;
+    // the site's controls as they are without ours …
+    roomBtn.dataset.out = '1';
+    const theirs = [...wrap.querySelectorAll('button, a[href], [role="button"]')].filter(k => k !== roomBtn && k.getClientRects().length);
+    const before = theirs.map(k => k.getBoundingClientRect().width);
+    // … nothing of theirs may get narrower or leave the bar
+    const fits = () => {
+      const wr = wrap.getBoundingClientRect();
+      if (wrap.scrollWidth > wrap.clientWidth + 1) return false;
+      return theirs.every((k, i) => {
+        const r = k.getBoundingClientRect();
+        return r.width >= before[i] - 0.5 && r.right <= wr.right + 1 && r.left >= wr.left - 1;
+      });
     };
-    // the recorder's own status for the entry: Public / Private / Offline / Error / RateLimit / … (statusToString)
-    const state = m => !m ? null : m.recording ? 'recording' : !m.running ? 'stopped' : SCE.streamon.describe(m);
-    recMenu = el('div', 'sce-rec-menu');
-    recMenu.setAttribute('role', 'menu');
-    recMenu.append(el('div', 'sce-rec-title', `${model} on ${inst.name}`));
-    recMenu.append(e.SC ? item('Remove normal stream', state(e.SC), () => S.remove(model, 'SC'), 'sce-rec-rm')
-      : item('Record normal stream', 'adds it, starts when live', () => S.register(model, 'SC')));
-    recMenu.append(e.SCVR ? item('Remove VR stream', state(e.SCVR), () => S.remove(model, 'SCVR'), 'sce-rec-rm')
-      : item('Record VR stream', 'the VR feed, if the room has one', () => S.register(model, 'SCVR')));
-    if (!e.SC || !e.SCVR) recMenu.append(item('Record both', 'normal + VR', () => S.register(model, 'SC*')));
-    if (e.SC && e.SCVR) recMenu.append(item('Remove both', '', () => S.remove(model, 'SC*'), 'sce-rec-rm'));
-    recMenu.append(item('Open recorder panel…', 'files, other instances', () => SCE.ui.toggle('rec')));
-    recBtn.parentElement.style.position = recBtn.parentElement.style.position || 'relative';
-    recBtn.after(recMenu);
-    const away = ev => { if (!recMenu || recMenu.contains(ev.target) || ev.target === recBtn) return; closeRecMenu(); document.removeEventListener('pointerdown', away, true); };
-    setTimeout(() => document.addEventListener('pointerdown', away, true), 0);
+    const alreadyOver = !fits(); // the site's own bar runs over: not ours to judge by
+    delete roomBtn.dataset.out;
+    roomBtn.dataset.compact = '1';
+    let out = false;
+    if (!alreadyOver) {
+      if (!fits()) out = true;
+      else if (window.innerWidth >= 480) { // a phone keeps the round button
+        delete roomBtn.dataset.compact;
+        if (!fits()) roomBtn.dataset.compact = '1';
+      }
+    }
+    if (out) roomBtn.dataset.out = '1';
+    if (out !== roomOut) { roomOut = out; ensureMenuTab(); }
+  }
+  // what the menu opens from: the room button, or what stands in for it
+  function menuAnchor() {
+    if (roomBtn && roomBtn.getClientRects().length) return roomBtn;
+    if (menuTab && menuTab.getClientRects().length) return menuTab;
+    if (stripEl && stripEl.getClientRects().length) return stripEl;
+    return null;
   }
 
-  function paintRec() {
-    if (!recBtn || !SCE.streamon) return;
-    const model = SCE.modelNames[SCE.currentModelId] || '';
-    const e = model ? SCE.streamon.entries(model) : {};
-    const any = e.SC || e.SCVR;
-    const rec = (e.SC && e.SC.recording) || (e.SCVR && e.SCVR.recording);
-    recBtn.classList.toggle('sce-on', !!rec);
-    recBtn.classList.toggle('sce-over', !!any && !rec);
-    recBtn.querySelector('.sce-rec-label').textContent = rec ? 'REC' : any ? 'Added' : 'REC';
-    recBtn.setAttribute('aria-label', rec ? 'Recording this room with StreaMonitor' : any ? 'Added on StreaMonitor' : 'Record this room');
-    recBtn.title = rec ? 'StreaMonitor is recording this room (click for VR / remove)' : any ? 'Added on StreaMonitor, not recording right now (click to manage)' : 'Record this room with StreaMonitor (one click)';
-  }
-
-  // ---------- room bar: token stats strip ----------
-  // The site leaves .view-cam-controls-wrapper__center empty; a compact strip
-  // there shows the money picture for this room: what the room has been tipped
-  // since you arrived, your share, and your balance.
-  let statsEl;
-  function ensureStats() {
-    const slot = document.querySelector('.view-cam-controls-wrapper__center');
-    if (!slot) return;
-    if (!statsEl || !statsEl.isConnected || statsEl.parentElement !== slot) {
-      statsEl = button('sce-btn sce-stats', '', e => (e.shiftKey || e.ctrlKey || e.metaKey) || !SCE.currentModelId
-        ? SCE.ui.toggle('tokens') : SCE.ui.openPerformer(SCE.currentModelId),
-      'Her income while you watched: payout, her cut, tip menu and rates (Shift+click for the token panel)');
-      slot.append(statsEl);
+  // ---------- the money line ----------
+  // A second line of the room bar, in the flow of the page: what the room has
+  // been tipped since you arrived, her share, what came from you, your balance
+  // — and, while a show of yours is running, how long, what it has cost, what
+  // reaches her and how much longer the balance lasts. Nothing is laid over
+  // the picture any more.
+  let stripEl;
+  function ensureStrip(slot) {
+    const host = slot.closest('.view-cam-controls') || (slot.parentElement && slot.parentElement.parentElement);
+    if (!host) return;
+    if (!stripEl || !stripEl.isConnected || stripEl.parentElement !== host) {
+      if (stripEl) stripEl.remove();
+      stripEl = button('sce-strip', '', e => stripEl.classList.contains('sce-strip--menu') ? toggleMenu()
+        : (e.shiftKey || e.ctrlKey || e.metaKey) || !SCE.currentModelId
+          ? SCE.ui.toggle('tokens') : SCE.ui.openPerformer(SCE.currentModelId));
+      stripKey = '';
+      host.append(stripEl);
     }
     paintStats();
   }
+  let stripKey = '';
   function paintStats() {
-    if (!statsEl) return;
+    paintRoom();
+    if (!stripEl) return;
     const c = SCE.counter, fmt = SCE.fmt;
     const m = c.models[SCE.currentModelId];
-    const cell = (label, value, cls) => { const s = el('span', 'sce-stat ' + (cls || '')); s.append(el('b', '', value), el('small', '', label)); return s; };
     const sh0 = SCE.share(SCE.currentModelId), sh = SCE.settings.showShares && sh0.studio ? sh0 : null;
     const show = c.show && String(c.show.modelId) === String(SCE.currentModelId) ? c.show : null;
     const cost = show ? SCE.showCost() : null;
     const away = !show ? SCE.away(SCE.currentModelId) : null;
-    statsEl.textContent = '';
-    statsEl.classList.toggle('sce-live-show', !!show);
-    statsEl.classList.toggle('sce-away-show', !!away);
-    statsEl.append(...[
-      show ? cell(`${fmt.showName(show.type)} · ${show.rate ? fmt.amt(show.rate) + '/min' : 'per minute'}`, `${fmt.clock(SCE.showElapsed())} · ${cost.estimated ? '~' : ''}${fmt.amt(cost.tokens)}`, 'sce-stat-show') : null,
-      away ? cell(`${fmt.showName(away.type)} with someone${away.rate ? ` · ${fmt.amt(away.rate)}/min` : ''}`, `${fmt.clock(away.sec)} · ~${fmt.amt(away.est + away.spyEst)}`, 'sce-stat-away') : null,
-      cell('room tips', fmt.amt(m ? m.room : 0), 'sce-stat-room'),
-      sh ? cell(`${(sh.name || 'she').split(/\s/)[0]} keeps`, fmt.cut(m ? m.room : 0, SCE.currentModelId), 'sce-stat-cut') : null,
-      cell('from you', fmt.amt(m ? m.mine : 0)),
-      cell('balance', typeof c.balance === 'number' ? (c.balanceEstimated ? '~' : '') + fmt.amt(c.balance) : '–'),
-    ].filter(Boolean));
-    statsEl.title = (show ? `${fmt.showName(show.type)} running for ${fmt.clock(SCE.showElapsed())}: ${cost.estimated ? 'about ' : ''}${fmt.tk(cost.tokens)} so far${m && m.showSec ? ` (earlier shows here: ${fmt.clock(m.showSec)}, ${fmt.tk(m.showTokens || 0)})` : ''}. ` : '')
+    const cells = [];
+    let low = false;
+    if (show) {
+      const rate = show.rate || 0;
+      cells.push([`${fmt.showName(show.type)}${rate ? ' · ' + fmt.amt(rate) + '/min' : ''}`, `${fmt.clock(SCE.showElapsed())} · ${cost.estimated ? '~' : ''}${fmt.amt(cost.tokens)}`, 'sce-stat-show']);
+      if (SCE.settings.privateTimer !== false) {
+        const name = (SCE.modelNames[show.modelId] || '').split(/[\s_-]/)[0];
+        const kept = fmt.kept(cost.tokens, show.modelId);
+        if (kept && SCE.settings.showShares) cells.push([`${name || 'she'} gets`, kept, 'sce-stat-cut']);
+        const bal = typeof c.balance === 'number' ? c.balance : null;
+        const left = rate > 0 && bal != null ? Math.floor(bal / rate) : null;
+        if (left != null) {
+          low = left <= 3;
+          cells.push(['balance lasts', left >= 120 ? 'over 2 hours' : `${left} more min`, low ? 'sce-stat-warn' : '']);
+        }
+      }
+    }
+    if (away) cells.push([`${fmt.showName(away.type)} with someone${away.rate ? ` · ${fmt.amt(away.rate)}/min` : ''}`, `${fmt.clock(away.sec)} · ~${fmt.amt(away.est + away.spyEst)}`, 'sce-stat-away']);
+    cells.push(['room tips', fmt.amt(m ? m.room : 0), 'sce-stat-room']);
+    if (sh) cells.push([`${(sh.name || 'she').split(/\s/)[0]} keeps`, fmt.cut(m ? m.room : 0, SCE.currentModelId), 'sce-stat-cut']);
+    cells.push(['from you', fmt.amt(m ? m.mine : 0), '']);
+    cells.push(['balance', typeof c.balance === 'number' ? (c.balanceEstimated ? '~' : '') + fmt.amt(c.balance) : '–', '']);
+    const key = JSON.stringify(cells);
+    if (key !== stripKey) {
+      stripKey = key;
+      stripEl.textContent = '';
+      for (const [label, value, cls] of cells) {
+        const s = el('span', 'sce-stat ' + (cls || ''), label);
+        s.append(el('b', '', value));
+        stripEl.append(s);
+      }
+    }
+    stripEl.classList.toggle('sce-strip--live', !!show || !!away);
+    stripEl.classList.toggle('sce-low', low);
+    const title = (show ? `${fmt.showName(show.type)} running for ${fmt.clock(SCE.showElapsed())}: ${cost.estimated ? 'about ' : ''}${fmt.tk(cost.tokens)} so far${m && m.showSec ? ` (earlier shows here: ${fmt.clock(m.showSec)}, ${fmt.tk(m.showTokens || 0)})` : ''}. ` : '')
       + (away ? `She is in a ${fmt.showName(away.type).toLowerCase()} with someone else for ${fmt.clock(away.sec)}: about ${fmt.tk(away.est)} at ${fmt.tk(away.rate)}/min${away.spyEst ? ` + ${fmt.tk(away.spyEst)} from spies` : ''} (estimate). ` : '')
-      + `Tips this room received since you arrived (${m ? m.count : 0} tips)${sh ? `, the ${sh.pct}% she keeps of that` : ''}, what you sent, and your balance. Click for the full breakdown.`;
+      + `Tips this room received since you arrived (${m ? m.count : 0} tips)${sh ? `, the ${sh.pct}% she keeps of that` : ''}, what you sent, and your balance. Click for her income (Shift+click for the token panel).`;
+    if (stripEl.title !== title) stripEl.title = title;
+    if (menu) tickMenu();
+  }
+
+  // ---------- the room menu ----------
+  // Recorder, player tools, VR views, stream details, the chat filter and the
+  // ways into the panel: one menu, opened from the room button. It is built
+  // when opened, rebuilt only when what it lists changes, and the numbers that
+  // tick (stream health, the show clock) are written in place.
+  let menu = null, menuBack = null, menuKey = '', menuAdjust = false;
+  let mStreamDot, mStreamText, mStatsBox, mShowBox, mSpeedBtn;
+  function closeMenu() {
+    if (!menu) return;
+    menu.remove(); menu = null;
+    if (menuBack) { menuBack.remove(); menuBack = null; }
+    mStreamDot = mStreamText = mStatsBox = mShowBox = mSpeedBtn = null;
+    window.removeEventListener('resize', placeMenu);
+    window.removeEventListener('scroll', placeMenu, true);
+    document.removeEventListener('keydown', menuKeys, true);
+    if (roomBtn) roomBtn.setAttribute('aria-expanded', 'false');
+    if (menuTab) menuTab.setAttribute('aria-expanded', 'false');
+  }
+  function menuKeys(e) {
+    if (e.key !== 'Escape' || !menu) return;
+    e.preventDefault(); e.stopPropagation();
+    closeMenu();
+    const a = menuAnchor();
+    if (a) try { a.focus(); } catch (err) {}
+  }
+  function toggleMenu() {
+    if (menu) return closeMenu();
+    if (!menuAnchor()) return;
+    menuBack = el('div', 'sce-menu-back');
+    menuBack.addEventListener('pointerdown', e => { e.preventDefault(); e.stopPropagation(); closeMenu(); });
+    menuBack.addEventListener('click', e => { e.preventDefault(); e.stopPropagation(); });
+    menu = el('div', 'sce-menu');
+    menu.setAttribute('role', 'menu');
+    menu.setAttribute('aria-label', 'SC Enhancer room menu');
+    menu.tabIndex = -1;
+    // nothing pressed in the menu may reach the page under it
+    for (const type of ['mousedown', 'mouseup', 'dblclick', 'pointerdown', 'click']) menu.addEventListener(type, e => e.stopPropagation());
+    menuKey = '';
+    document.body.append(menuBack, menu);
+    if (roomBtn) roomBtn.setAttribute('aria-expanded', 'true');
+    if (menuTab) menuTab.setAttribute('aria-expanded', 'true');
+    renderMenu();
+    window.addEventListener('resize', placeMenu);
+    window.addEventListener('scroll', placeMenu, true);
+    document.addEventListener('keydown', menuKeys, true);
+    try { menu.focus({ preventScroll: true }); } catch (e) {}
+  }
+  // Beside the button, on whichever side has the room; the stylesheet turns it
+  // into a bottom sheet on phones and ignores these.
+  function placeMenu() {
+    if (!menu) return;
+    const anchor = menuAnchor();
+    if (!anchor) return closeMenu();
+    const r = anchor.getBoundingClientRect(), vw = window.innerWidth, vh = window.innerHeight;
+    const w = Math.min(304, vw - 16);
+    const above = r.top - 14, below = vh - r.bottom - 14;
+    const up = above >= 360 || above >= below;
+    const s = menu.style;
+    s.left = Math.round(Math.max(8, Math.min(r.left, vw - w - 8))) + 'px';
+    s.maxHeight = Math.max(160, Math.round(up ? above : below)) + 'px';
+    if (up) { s.top = 'auto'; s.bottom = Math.round(vh - r.top + 6) + 'px'; }
+    else { s.bottom = 'auto'; s.top = Math.round(r.bottom + 6) + 'px'; }
+  }
+  const menuItem = (label, sub, onClick, opts) => {
+    const o = opts || {};
+    const b = button('sce-mi ' + (o.cls || ''), '', () => { if (!o.keep) closeMenu(); onClick(); });
+    b.setAttribute('role', o.sw != null ? 'menuitemcheckbox' : 'menuitem');
+    const t = el('span', 'sce-mi-t');
+    t.append(el('span', '', label));
+    if (sub) t.append(el('small', '', sub));
+    b.append(t);
+    if (o.value != null) b.append(el('span', 'sce-mi-v', o.value));
+    if (o.sw != null) { b.setAttribute('aria-checked', String(!!o.sw)); b.append(el('span', 'sce-sw')); }
+    return b;
+  };
+  function menuState() {
+    const V = SCE.video, P = SCE.player, S = SCE.streamon, r = recState();
+    const inst = S && S.instances.find(i => i.base === S.active);
+    const vr = !!(P && P.on && P.isVr && P.isVr());
+    const st = SCE.media.state;
+    return {
+      model: r.model, stream: !!streamStats(), open: !!(V && V.expanded), adjust: menuAdjust, video: !!(V && V.el),
+      show: !!myShow(), drm: !!drmNow(),
+      rec: inst && inst.token && r.model ? [inst.name, r.e.SC ? S.describe(r.e.SC) : null, r.e.SCVR ? S.describe(r.e.SCVR) : null, !!r.e.SC && !!r.e.SC.recording, !!r.e.SCVR && !!r.e.SCVR.recording] : null,
+      hasRec: !!S, vr, mode: vr ? P.mode : '', eye: vr ? P.eye : '', note: (P && P.note) || '',
+      spam: !!SCE.settings.spamFilter, hidden: SCE.spamHidden || 0,
+      media: st.peerId && String(st.peerId) === String(SCE.currentModelId) ? st.items.size : -1,
+      income: !!incomeTab, id: SCE.currentModelId || '',
+    };
+  }
+  function renderMenu() {
+    if (!menu) return;
+    const s = menuState();
+    const key = JSON.stringify(s);
+    if (key === menuKey) { tickMenu(); return; }
+    // someone is dragging a slider: leave the menu be until they let go
+    if (menu.contains(document.activeElement) && document.activeElement.tagName === 'INPUT' && menuKey) { tickMenu(); return; }
+    menuKey = key;
+    const V = SCE.video, P = SCE.player, S = SCE.streamon;
+    const keepScroll = menu.scrollTop;
+    menu.textContent = '';
+    mStreamDot = mStreamText = mStatsBox = mShowBox = mSpeedBtn = null;
+
+    const head = el('div', 'sce-menu-head');
+    head.append(el('b', '', s.model || 'SC Enhancer'));
+    const x = button('sce-menu-x', '×', () => closeMenu(), 'Close');
+    x.setAttribute('aria-label', 'Close');
+    head.append(x);
+    menu.append(head);
+
+    if (s.show) { mShowBox = el('div', 'sce-showbox'); mShowBox.setAttribute('role', 'status'); menu.append(mShowBox); }
+    if (s.note) menu.append(el('div', 'sce-menu-note', s.note));
+
+    if (s.stream) {
+      const b = menuItem('', s.open ? 'Hide the stream details' : 'Stream details', () => { V.expanded = !V.expanded; renderMenu(); }, { keep: true, cls: 'sce-stream' });
+      mStreamDot = el('span', 'sce-dot sce-idle');
+      mStreamText = b.querySelector('.sce-mi-t > span');
+      b.prepend(mStreamDot);
+      b.setAttribute('aria-expanded', String(s.open));
+      menu.append(b);
+      if (s.open) { mStatsBox = el('div', 'sce-kv'); menu.append(mStatsBox); }
+    }
+
+    if (s.hasRec) {
+      menu.append(el('div', 'sce-mh', s.rec ? `Recorder · ${s.rec[0]}` : 'Recorder'));
+      if (!s.rec) {
+        menu.append(menuItem('Set up the recorder…', 'StreaMonitor: pick an instance and sign in', () => SCE.ui.toggle('rec')));
+      } else {
+        const model = s.model, e = S.entries(model);
+        // the recorder's own status for the entry: Public / Private / Offline / Error / RateLimit / … (statusToString)
+        const state = m => !m ? null : m.recording ? 'recording' : !m.running ? 'stopped' : S.describe(m);
+        menu.append(e.SC ? menuItem('Remove normal stream', state(e.SC), () => S.remove(model, 'SC'), { cls: 'sce-danger' })
+          : menuItem('Record normal stream', 'adds it, starts when live', () => S.register(model, 'SC')));
+        menu.append(e.SCVR ? menuItem('Remove VR stream', state(e.SCVR), () => S.remove(model, 'SCVR'), { cls: 'sce-danger' })
+          : menuItem('Record VR stream', 'the VR feed, if the room has one', () => S.register(model, 'SCVR')));
+        if (!e.SC || !e.SCVR) menu.append(menuItem('Record both', 'normal + VR', () => S.register(model, 'SC*')));
+        if (e.SC && e.SCVR) menu.append(menuItem('Remove both', '', () => S.remove(model, 'SC*'), { cls: 'sce-danger' }));
+        menu.append(menuItem('Open the recorder…', 'files, other instances', () => { if (recTab && recBox) setRecOpen(!recOpen); else SCE.ui.toggle('rec'); }));
+      }
+    }
+
+    if (s.vr) {
+      menu.append(el('div', 'sce-mh', 'VR view'));
+      menu.append(menuItem('Watch her VR feed', s.mode !== 'flat' ? 'on — the flat room is paused' : 'instead of the flat room (or press V)',
+        () => { P.toggleVr(); renderMenu(); }, { keep: true, sw: s.mode !== 'flat' }));
+      if (s.mode !== 'flat') {
+        const seg = el('div', 'sce-seg');
+        const pick = (label, act, on, title) => { const b = button('', label, () => { P.act(act); renderMenu(); }, title); if (on != null) b.setAttribute('aria-pressed', String(on)); seg.append(b); };
+        pick('Flat VR', 'look', s.mode === 'look', 'The fish-eye opened out flat — drag to look about, wheel or pinch to zoom');
+        pick('Both eyes', 'pair', s.mode === 'pair', 'Exactly as it is sent: the two cameras side by side');
+        pick(s.mode === 'eye' ? (s.eye === 'r' ? 'Right eye' : 'Left eye') : 'One eye', 'eye', s.mode === 'eye', 'One of the two cameras; press again for the other');
+        if (s.mode === 'look') pick('Recentre', 'centre', null, 'Back to the middle, at the usual width');
+        menu.append(seg);
+      }
+    }
+
+    if (s.video && SCE.settings.videoHud) {
+      menu.append(el('div', 'sce-mh', 'Player'));
+      const seg = el('div', 'sce-seg');
+      seg.append(button('', 'Go live', () => { V.toLive(); closeMenu(); }, 'Jump to the newest moment of the stream'));
+      mSpeedBtn = button('', '1×', () => V.cycleSpeed(), 'Playback speed');
+      seg.append(mSpeedBtn,
+        button('', 'Pop out', () => { closeMenu(); V.pip(); }, 'Picture-in-picture'),
+        button('', 'Screenshot', () => { V.shot(); closeMenu(); }, 'Save the current frame'));
+      const adj = button('', 'Adjust', () => { menuAdjust = !menuAdjust; renderMenu(); }, 'Brightness, contrast, colour');
+      adj.setAttribute('aria-pressed', String(menuAdjust));
+      seg.append(adj);
+      menu.append(seg);
+      if (menuAdjust) menu.append(buildAdjust());
+    }
+
+    menu.append(el('div', 'sce-mh', 'Chat'));
+    menu.append(menuItem('Hide repeated messages', s.spam ? (s.hidden ? `${s.hidden} hidden so far` : 'on') : 'pasted over and over',
+      () => SCE.setSetting('spamFilter', !SCE.settings.spamFilter), { keep: true, sw: s.spam }));
+    if (s.media >= 0) menu.append(menuItem('Photos and videos', 'of your conversation with her', () => SCE.ui.openGallery(), { value: s.media ? String(s.media) : '' }));
+
+    menu.append(el('div', 'sce-mh', 'More'));
+    if (s.id) menu.append(menuItem('Her income', 'payout, her cut, tip menu and rates',
+      () => { if (incomeTab && incomeBox) setIncomeOpen(!incomeOpen); else SCE.ui.openPerformer(SCE.currentModelId); }));
+    menu.append(menuItem('Token counter', 'what you spent, room by room', () => SCE.ui.toggle('tokens')));
+    menu.append(menuItem('Find models', 'new only, country + age, live previews', () => openFind()));
+    menu.append(menuItem('All settings', 'the SC Enhancer panel (Alt+S)', () => SCE.ui.toggle()));
+
+    placeMenu();
+    menu.scrollTop = keepScroll;
+    tickMenu();
+  }
+  function buildAdjust() {
+    const V = SCE.video;
+    const adjust = el('div', 'sce-adjust');
+    const f = Object.assign({ b: 100, c: 100, s: 100 }, SCE.settings.videoFilter);
+    const sliders = {};
+    for (const [key, label] of [['b', 'Brightness'], ['c', 'Contrast'], ['s', 'Colour']]) {
+      const row = el('label', '', label);
+      const input = el('input');
+      input.type = 'range'; input.min = '50'; input.max = '200'; input.step = '5'; input.value = String(f[key]);
+      input.addEventListener('input', () => {
+        f[key] = Number(input.value);
+        SCE.settings.videoFilter = Object.assign({}, f);
+        V.applyFilter();
+      });
+      input.addEventListener('change', () => SCE.setSetting('videoFilter', Object.assign({}, f)));
+      sliders[key] = input;
+      row.append(input);
+      adjust.append(row);
+    }
+    adjust.append(button('', 'Reset', () => {
+      for (const k of ['b', 'c', 's']) { f[k] = 100; sliders[k].value = '100'; }
+      SCE.setSetting('videoFilter', { b: 100, c: 100, s: 100 });
+    }));
+    return adjust;
+  }
+  // the parts that tick
+  function tickMenu() {
+    if (!menu) return;
+    const st = streamStats(), fmt = SCE.fmt;
+    if (mStreamDot && st) {
+      const tone = 'sce-dot sce-' + st.tone;
+      if (mStreamDot.className !== tone) mStreamDot.className = tone;
+      setText(mStreamText, streamText(st, true) || 'Stream');
+    }
+    if (mSpeedBtn && st) setText(mSpeedBtn, `${st.rate}×`);
+    if (mStatsBox && st) {
+      const drm = drmNow();
+      const rows = [
+        ['Status', st.state],
+        ['Resolution', st.width ? `${st.width}×${st.height}` : '–'],
+        ['Frame rate', st.fps ? `${st.fps} fps` : '–'],
+        ['Dropped frames', st.frames ? `${st.dropped} of ${st.frames}` : '–'],
+        ['Buffer ahead', `${st.buffer.toFixed(1)} s`],
+        ['Behind live', `${st.behind.toFixed(1)} s`],
+        ['Incoming', st.kbps ? `${st.kbps >= 1000 ? (st.kbps / 1000).toFixed(1) + ' Mbit/s' : st.kbps + ' kbit/s'}` : (st.segments ? 'receiving' : '–')],
+        ['Last data', st.sinceData < 1.5 ? 'now' : `${st.sinceData.toFixed(0)} s ago`],
+        ['Speed', `${st.rate}×`],
+      ];
+      if (drm) rows.push(['Protection', 'DRM' + (drm.keySystem ? ` · ${drm.keySystem}` : '') + (drm.via ? ` (${drm.via})` : '')]);
+      // Age, when the room gave us one. An exact year if the server has it, the
+      // band's range (e.g. 22–29) when it only tags a band, both when it has
+      // both. Shown only when there is something real to show.
+      const a = SCE.room && SCE.room.age;
+      if (a && (a.exact || a.lo)) {
+        const range = a.lo ? `${a.lo}–${a.hi}` : '';
+        const txt = a.exact ? (range ? `${a.exact} (${range})` : `${a.exact}`) : range;
+        rows.push(['Age', txt + (a.exact ? '' : ' · band')]);
+      }
+      if (mStatsBox.children.length !== rows.length) {
+        mStatsBox.textContent = '';
+        for (const [k] of rows) { const row = el('div'); row.append(el('span', '', k), el('span')); mStatsBox.append(row); }
+      }
+      rows.forEach(([, val], i) => setText(mStatsBox.children[i].lastChild, val));
+    }
+    const show = myShow();
+    if (mShowBox && show) {
+      // the private show counter: how long, what it has cost, what reaches
+      // her, and how much longer the balance lasts
+      const id = show.modelId, sec = SCE.showElapsed(), cost = SCE.showCost(), rate = show.rate || 0;
+      const bal = typeof SCE.counter.balance === 'number' ? SCE.counter.balance : null;
+      const left = rate > 0 && bal != null ? Math.floor(bal / rate) : null;
+      const name = (SCE.modelNames[id] || '').split(/[\s_-]/)[0];
+      const kept = fmt.kept(cost.tokens, id);
+      const rows = [['Cost so far', `${cost.estimated ? '~' : ''}${fmt.amt(cost.tokens)}`, 'sce-priv-cost'], ['Per minute', rate ? fmt.amt(rate) : '–', '']];
+      if (kept && SCE.settings.showShares) rows.push([`${name || 'She'} gets`, kept, 'sce-priv-her']);
+      if (left != null) rows.push(['Balance lasts', left >= 120 ? 'over 2 hours' : `${left} more minute${left === 1 ? '' : 's'}`, left <= 3 ? 'sce-priv-warn' : '']);
+      if (mShowBox.children.length !== rows.length + 2) {
+        mShowBox.textContent = '';
+        mShowBox.append(el('div', 'sce-priv-head'), el('div', 'sce-priv-time'));
+        for (const r of rows) { const d = el('div', 'sce-priv-row'); d.append(el('span'), el('b')); mShowBox.append(d); }
+      }
+      setText(mShowBox.children[0], `${fmt.showName(show.type)}${name ? ' · ' + name : ''}`);
+      setText(mShowBox.children[1], fmt.clock(sec));
+      rows.forEach(([l, v, cls], i) => {
+        const d = mShowBox.children[i + 2];
+        const c = 'sce-priv-row ' + cls;
+        if (d.className !== c) d.className = c;
+        setText(d.firstChild, l); setText(d.lastChild, v);
+      });
+      mShowBox.classList.toggle('sce-low', left != null && left <= 3);
+    }
   }
 
   // ---------- bulk adverts inside a conversation ----------
@@ -503,51 +1099,6 @@
   function restoreMassNodes() {
     for (const n of document.querySelectorAll('[data-sce-mass]')) { n.style.display = ''; delete n.dataset.sceMass; }
     for (const n of document.querySelectorAll('[data-sce-day]')) { n.style.display = ''; delete n.dataset.sceDay; }
-  }
-
-  // ---------- the private show counter ----------
-  // While a show of yours is running it sits on the player: how long, what it
-  // has cost, what reaches her, and how much longer the balance lasts.
-  let privBox;
-  function ensurePrivate() {
-    const show = SCE.counter.show;
-    const on = !!show && SCE.settings.privateTimer !== false;
-    if (!on) { if (privBox) { privBox.remove(); privBox = null; } return; }
-    const slot = document.querySelector('.video-player, .ViewCamWrapper__video, [class*="ViewCamWrapper__video"]');
-    if (!slot) return;
-    if (!privBox || !privBox.isConnected || privBox.parentElement !== slot) {
-      privBox = el('div', 'sce-priv');
-      privBox.setAttribute('role', 'status');
-      if (getComputedStyle(slot).position === 'static') slot.style.position = 'relative';
-      slot.append(privBox);
-    }
-    paintPrivate();
-  }
-  function paintPrivate() {
-    if (!privBox) return;
-    const show = SCE.counter.show;
-    if (!show) { privBox.remove(); privBox = null; return; }
-    const fmt = SCE.fmt, id = show.modelId;
-    const sec = SCE.showElapsed();
-    const cost = SCE.showCost();
-    const rate = show.rate || 0;
-    const bal = typeof SCE.counter.balance === 'number' ? SCE.counter.balance : null;
-    const left = rate > 0 && bal != null ? Math.floor(bal / rate) : null;
-    const name = (SCE.modelNames[id] || '').split(/[\s_-]/)[0];
-    const kept = fmt.kept(cost.tokens, id);
-    const row = (l, v, cls) => { const d = el('div', 'sce-priv-row ' + (cls || '')); d.append(el('span', '', l), el('b', '', v)); return d; };
-    privBox.textContent = '';
-    privBox.append(el('div', 'sce-priv-head', `${fmt.showName(show.type)}${name ? ' · ' + name : ''}`));
-    privBox.append(el('div', 'sce-priv-time', fmt.clock(sec)));
-    privBox.append(row('Cost so far', `${cost.estimated ? '~' : ''}${fmt.amt(cost.tokens)}`, 'sce-priv-cost'));
-    privBox.append(row('Per minute', rate ? fmt.amt(rate) : '–'));
-    if (kept && SCE.settings.showShares) privBox.append(row(`${name || 'She'} gets`, kept, 'sce-priv-her'));
-    if (left != null) {
-      const warn = left <= 3;
-      privBox.append(row('Balance lasts', left >= 120 ? 'over 2 hours' : `${left} more minute${left === 1 ? '' : 's'}`, warn ? 'sce-priv-warn' : ''));
-      privBox.classList.toggle('sce-priv-low', warn);
-    }
-    privBox.title = `${fmt.showName(show.type)} running for ${fmt.clock(sec)}. ${cost.estimated ? 'About ' : ''}${fmt.tk(cost.tokens)} so far${rate ? ` at ${fmt.tk(rate)} a minute` : ''}.`;
   }
 
   // ---------- translating what people write ----------
@@ -705,31 +1256,152 @@
       break;
     }
     if (!head) return;
-    cleanBtn = button('sce-btn sce-sm sce-clean', 'Clean up', () => SCE.ui.openPurge(),
+    cleanBtn = button('sce-btn sce-clean', 'Clean up', () => SCE.ui.openPurge(),
       'Pick the conversations to keep and remove the rest');
     head.append(cleanBtn);
   }
 
-  // ---------- income section under the video ----------
-  // The room page's own info block (.view-cam-info: topic, goal, king) gets the
-  // performer's money picture right after it: tips → payout → her cut, where
-  // your money goes, tip menu and rates. Collapsible; the state is remembered.
+  // ---------- our tabs in the chat's tab bar ----------
+  // "Income" and "Recorder" are tabs like the site's own: its tab class does
+  // the layout, so they are a labelled tab on a wide screen and one more icon
+  // on the phone's rail. Their content takes the chat area while open, and
+  // any of the site's tabs closes it again.
   let incomeBox, incomeBody, incomeTab, incomeInfo = null, incomeKey = '', incomeOpen = false;
+  let recBox, recBody, recTab, recOpen = false, recKey = '';
+  function makeTab(cls, icon, label, title, toggle) {
+    const t = el('div', 'model-chat-nav-item sce-tab ' + cls);
+    t.setAttribute('role', 'tab'); t.tabIndex = 0;
+    t.innerHTML = icon; // static markup defined above
+    t.append(el('span', 'model-chat-nav-item-label', label), el('span', 'model-chat-nav-item-count sce-tab-count'));
+    t.title = title;
+    t.setAttribute('aria-label', label);
+    t.setAttribute('aria-selected', 'false');
+    t.addEventListener('click', e => { e.stopPropagation(); toggle(); });
+    t.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggle(); } });
+    return t;
+  }
   // Our tabs go after the site's tabs and before its trailing "…" settings
   // button, in the order Income, Recorder. Nothing is moved unless the order
   // is actually wrong: a tab that is re-inserted mid-click never gets the click.
+  // The room menu's stand-in on the tab bar, there only while the room button
+  // has had to leave the room bar. With no tab bar to go to, the money line
+  // under the room bar opens the menu instead.
+  let menuTab;
+  function ensureMenuTab() {
+    const nav = document.querySelector('.model-chat-nav');
+    const want = roomOut && !!nav && nav.getClientRects().length > 0;
+    if (!want) { if (menuTab) { const p = menuTab.parentElement; menuTab.remove(); menuTab = null; fitKey = ''; if (p) placeTabs(p); } }
+    else if (!menuTab || !menuTab.isConnected || menuTab.parentElement !== nav) {
+      if (menuTab) menuTab.remove();
+      menuTab = makeTab('sce-menu-tab', ICON, 'Tools', 'SC Enhancer: recorder, player tools and stream details', () => toggleMenu());
+      menuTab.setAttribute('role', 'button');
+      menuTab.removeAttribute('aria-selected');
+      menuTab.setAttribute('aria-haspopup', 'menu');
+      menuTab.setAttribute('aria-expanded', String(!!menu));
+      watchNav(nav);
+      placeTabs(nav);
+    }
+    syncStripMenu();
+  }
+  function syncStripMenu() {
+    if (stripEl) stripEl.classList.toggle('sce-strip--menu', roomOut && !(menuTab && menuTab.getClientRects().length));
+  }
+  // "Media": the photos and videos of your private conversation with her, one
+  // click from the chat bar. If the site has not loaded that conversation yet,
+  // it is pointed at her and crawled before the gallery opens, so the gallery
+  // never shows somebody else's media.
+  let mediaTab;
+  function openRoomMedia() {
+    const me = SCE.me && SCE.me.id, her = SCE.currentModelId;
+    const st = SCE.media && SCE.media.state;
+    if (st && me && her && String(st.peerId) !== String(her)) {
+      SCE.media.onConversation({ url: location.href, userId: me, peerId: her, data: null });
+      SCE.media.loadAll();
+    }
+    SCE.ui.openGallery();
+  }
+  function ensureMediaTab() {
+    const nav = document.querySelector('.model-chat-nav');
+    const want = !!nav && !!SCE.currentModelId && !!(SCE.me && SCE.me.id) && !!SCE.media && !!(SCE.ui && SCE.ui.openGallery);
+    if (!want) { if (mediaTab) { const p = mediaTab.parentElement; mediaTab.remove(); mediaTab = null; fitKey = ''; if (p) placeTabs(p); } return; }
+    if (!mediaTab || !mediaTab.isConnected || mediaTab.parentElement !== nav) {
+      if (mediaTab) mediaTab.remove();
+      mediaTab = makeTab('sce-media-tab', ICON_MEDIA, 'Media', 'Photos and videos of your private chat with her', openRoomMedia);
+      mediaTab.setAttribute('role', 'button');
+      mediaTab.removeAttribute('aria-selected');
+      watchNav(nav);
+      placeTabs(nav);
+    }
+    const st = SCE.media.state;
+    const n = st.peerId && String(st.peerId) === String(SCE.currentModelId) ? st.items.size : 0;
+    setText(mediaTab.querySelector('.sce-tab-count'), n ? String(n) : '');
+  }
   function placeTabs(nav) {
-    const ours = [incomeTab, recTab].filter(t => t && t.isConnected !== false && t.parentElement === nav || (t && !t.parentElement));
+    const ours = [menuTab, mediaTab, incomeTab, recTab].filter(t => t && (t.parentElement === nav || !t.parentElement));
     if (!ours.length) return;
     const settings = nav.querySelector(':scope > .chat-settings, :scope > [class*="ChatSettings"]');
     // expected: [...site tabs, ...ours, settings?]
     const kids = [...nav.children];
     const siteKids = kids.filter(k => !ours.includes(k) && k !== settings);
     const want = siteKids.concat(ours, settings ? [settings] : []);
-    if (want.length === kids.length && want.every((k, i) => kids[i] === k)) return; // already right
-    for (const t of ours) { if (settings) settings.before(t); else nav.append(t); }
+    if (!(want.length === kids.length && want.every((k, i) => kids[i] === k))) {
+      for (const t of ours) { if (settings) settings.before(t); else nav.append(t); }
+    }
+    fitTabs(nav, ours, settings);
   }
-  function placeTab(nav) { placeTabs(nav); }
+  // On a wide screen the "…" button is pinned to the right end of the bar; our
+  // tabs must end before it. When the labels do not fit, they go and the icons
+  // stay — the site's own tabs are never squeezed.
+  let fitKey = '';
+  function fitTabs(nav, ours, settings) {
+    const nr = nav.getBoundingClientRect();
+    const rail = nr.height > nr.width * 1.5; // the phone rail: icons only anyway
+    const key = [Math.round(nr.width), Math.round(nr.height), ours.length, ours.map(t => t.textContent).join('|'), nav.children.length].join(',');
+    if (key === fitKey) return;
+    fitKey = key;
+    // (a data attribute, not a class: the bar stays the site's own element)
+    delete nav.dataset.sceTabs;
+    delete nav.dataset.sceRail;
+    if (rail) {
+      // the rail is only so tall: where our icons would squeeze the site's,
+      // ours go — the recorder first, then income (both are in the room menu)
+      const theirs = [...nav.children].filter(k => !ours.includes(k) && k.getClientRects().length);
+      nav.dataset.sceRail = 'gone';
+      const before = theirs.map(k => k.getBoundingClientRect().height);
+      const squeezed = () => nav.scrollHeight > nav.clientHeight + 1 ||
+        theirs.some((k, i) => k.getBoundingClientRect().height < before[i] - 0.5);
+      const alreadyOver = nav.scrollHeight > nav.clientHeight + 1;
+      delete nav.dataset.sceRail;
+      if (!alreadyOver) for (const level of ['one', 'none', 'gone']) {
+        if (!squeezed()) break;
+        nav.dataset.sceRail = level;
+      }
+      syncStripMenu();
+      return;
+    }
+    const sr = settings && settings.getClientRects().length ? settings.getBoundingClientRect() : null;
+    const limit = (sr && sr.left > nr.left + nr.width / 2 ? sr.left : nr.right) - 4;
+    const over = () => ours[ours.length - 1].getBoundingClientRect().right > limit;
+    // first the labels go, then the small figures beside the icons
+    if (over()) nav.dataset.sceTabs = 'tight';
+    if (over()) nav.dataset.sceTabs = 'tighter';
+    // still not enough: ours give way (the room menu opens both views)
+    const shown = () => ours.filter(t => t.getClientRects().length);
+    const overAny = () => { const s = shown(); return !!s.length && s[s.length - 1].getBoundingClientRect().right > limit; };
+    if (overAny()) nav.dataset.sceTabs = 'one';
+    if (overAny()) nav.dataset.sceTabs = 'none';
+  }
+  // where the open view starts: under the tab row, or beside the tab rail
+  function navOffsets(nav, wrapper) {
+    const nr = nav.getBoundingClientRect(), wr = wrapper.getBoundingClientRect();
+    const rail = nr.height > nr.width * 1.5;
+    return { t: rail ? 0 : Math.max(0, Math.round(nr.bottom - wr.top)) || 48, l: rail ? Math.max(0, Math.round(nr.right - wr.left)) : 0 };
+  }
+  function applyOffsets(box, nav, wrapper) {
+    const o = navOffsets(nav, wrapper);
+    if (box.style.getPropertyValue('--sce-nav-t') !== o.t + 'px') box.style.setProperty('--sce-nav-t', o.t + 'px');
+    if (box.style.getPropertyValue('--sce-nav-l') !== o.l + 'px') box.style.setProperty('--sce-nav-l', o.l + 'px');
+  }
   function setIncomeOpen(open) {
     incomeOpen = !!open;
     if (incomeOpen && recOpen) setRecOpen(false);
@@ -741,7 +1413,6 @@
   // ---------- recorder tab in the chat bar ----------
   // The StreaMonitor panel (this room's record / remove, instances, files) as
   // a tab beside Income: the recorder lives inside the site's chat column.
-  let recBox, recBody, recTab, recOpen = false, recKey = '';
   function setRecOpen(open) {
     recOpen = !!open;
     if (recOpen && incomeOpen) setIncomeOpen(false);
@@ -749,18 +1420,20 @@
     if (recTab) { recTab.classList.toggle('sce-on', recOpen); recTab.setAttribute('aria-selected', String(recOpen)); }
     if (recOpen) { recKey = ''; paintRecTab(); }
   }
+  // any of the site's own tabs closes ours
+  function watchNav(nav) {
+    if (nav.dataset.sceNav) return;
+    nav.dataset.sceNav = '1';
+    nav.addEventListener('click', e => { if (!e.target.closest('.sce-tab')) { setIncomeOpen(false); setRecOpen(false); } });
+  }
   function ensureRecTab() {
     const nav = document.querySelector('.model-chat-nav');
     const wrapper = nav && nav.closest('.model-chat-wrapper');
     if (!nav || !wrapper || !SCE.streamon || !SCE.ui || !SCE.ui.renderRecInto) { if (recBox) { recBox.remove(); recBox = null; } if (recTab) { recTab.remove(); recTab = null; } return; }
     if (!recTab || !recTab.isConnected || recTab.parentElement !== nav) {
-      recTab = el('div', 'model-chat-nav-item sce-rec-tab');
-      recTab.setAttribute('role', 'tab'); recTab.tabIndex = 0;
-      recTab.append(el('span', 'model-chat-nav-item-label', 'Recorder'));
-      recTab.title = 'StreaMonitor: record this room, instances, recordings';
-      recTab.addEventListener('click', e => { e.stopPropagation(); setRecOpen(!recOpen); });
-      recTab.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setRecOpen(!recOpen); } });
-      if (!nav.dataset.sceRecNav) { nav.dataset.sceRecNav = '1'; nav.addEventListener('click', e => { if (!e.target.closest('.sce-rec-tab, .sce-income-tab')) setRecOpen(false); }); }
+      if (recTab) recTab.remove();
+      recTab = makeTab('sce-rec-tab', ICON_REC, 'Recorder', 'StreaMonitor: record this room, instances, recordings', () => setRecOpen(!recOpen));
+      watchNav(nav);
     }
     placeTabs(nav); // Income, then Recorder, then the site's "…"
     if (!recBox || !recBox.isConnected) {
@@ -771,22 +1444,23 @@
       recKey = '';
     }
     if (recBox.parentElement !== wrapper) wrapper.append(recBox);
-    if (incomeBox) { recBox.style.setProperty('--sce-nav', incomeBox.style.getPropertyValue('--sce-nav')); recBox.style.setProperty('--sce-bg', incomeBox.style.getPropertyValue('--sce-bg')); }
+    applyOffsets(recBox, nav, wrapper);
+    if (incomeBox) recBox.style.setProperty('--sce-bg', incomeBox.style.getPropertyValue('--sce-bg'));
     setRecOpen(recOpen);
     paintRecTab();
   }
   function paintRecTab() {
     if (!recBox || !recTab) return;
-    const S = SCE.streamon, model = SCE.modelNames[SCE.currentModelId] || '';
-    const e = model ? S.entries(model) : {};
-    const rec = (e.SC && e.SC.recording) || (e.SCVR && e.SCVR.recording);
-    const label = recTab.querySelector('.model-chat-nav-item-label');
-    label.textContent = rec ? '● Recording' : (e.SC || e.SCVR) ? 'Recorder · added' : 'Recorder';
-    label.classList.toggle('sce-rec-live', !!rec);
+    const S = SCE.streamon, r = recState(), model = r.model;
+    setText(recTab.querySelector('.sce-tab-count'), r.rec ? 'REC' : r.any ? 'added' : '');
+    recTab.classList.toggle('sce-rec-live', r.rec);
+    const title = r.rec ? 'StreaMonitor is recording this room' : r.any ? 'On the recorder, not recording right now' : 'StreaMonitor: record this room, instances, recordings';
+    if (recTab.title !== title) recTab.title = title;
+    if (recTab.parentElement) placeTabs(recTab.parentElement); // the words changed: measure again
     if (!recOpen) return;
     // the panel re-renders only when something in it changed
     const key = JSON.stringify([model, S.active, S.busy, S.note, S.scanning, (S.models || []).map(m => [m.username, m.siteSlug, m.status, m.running, m.recording]),
-      S.instances.map(i => [i.base, !!i.token, i.alive]), S.files && [S.files.folder, (S.files.folders || []).length, (S.files.jobs || []).map(j => j.state)]]);
+      S.instances.map(i => [i.base, !!i.token, i.alive, i.auth, i.authError]), S.files && [S.files.folder, (S.files.folders || []).length, (S.files.jobs || []).map(j => j.state)]]);
     if (key === recKey) return;
     recKey = key;
     const typing = recBody.contains(document.activeElement) && /INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName);
@@ -794,72 +1468,91 @@
     SCE.ui.renderRecInto(recBody);
   }
 
-  // ---------- REC badge on the site's own model cards ----------
+  // ---------- REC / DRM tags on the site's own model cards ----------
   // Listing cards ([data-testid="model-list-item"] with the link to /username)
-  // get a small REC tag when the model is on the recorder: red while recording.
+  // get a small REC tag when the model is on the recorder (red while it is
+  // recording), and a lock when her stream was seen under DRM. The tag is one
+  // more badge in the row where the site keeps its own (phone, toy, VR), so it
+  // never lands on one of them; only a card without that row gets it in a corner.
+  const CARD = '[data-testid="model-list-item"], .model-list-item, [class*="ModelListPrimitives__itemRoot"]';
+  function cardLink(card) {
+    const a = card.querySelector('a[href^="/"]');
+    const m = a && /^\/([A-Za-z0-9_-]{3,})\/?$/.exec(a.getAttribute('href') || '');
+    return m ? { a, name: m[1] } : null;
+  }
+  function badgeRow(host) {
+    let row = host.querySelector('[class*="ModelListItemBadge"]:not(.sce-badge)');
+    while (row && row.parentElement && row.parentElement !== host) row = row.parentElement;
+    return row && row.parentElement === host ? row : null;
+  }
+  function placeBadge(host, badge, right) {
+    const row = badgeRow(host);
+    if (row) {
+      badge.classList.remove('sce-badge--float');
+      // the site's right-hand group ("new", …) stays last
+      const tail = [...row.children].reverse().find(k => k.tagName === 'DIV' && !k.classList.contains('sce-badge'));
+      if (tail) { if (badge.nextElementSibling !== tail || badge.parentElement !== row) tail.before(badge); }
+      else if (badge.parentElement !== row) row.append(badge);
+    } else {
+      badge.classList.add('sce-badge--float');
+      host.dataset.sceHost = '1';
+      if (badge.parentElement !== host) host.append(badge);
+    }
+    void right;
+  }
   function paintRecBadges() {
     const S = SCE.streamon;
-    if (!S || !S.models || !S.models.length) return; // nothing on the recorder: no cards to mark
-    for (const card of document.querySelectorAll('[data-testid="model-list-item"], .model-list-item')) {
-      const a = card.querySelector('a[href^="/"]');
-      const m = a && /^\/([A-Za-z0-9_-]{3,})\/?$/.exec(a.getAttribute('href') || '');
-      let badge = card.querySelector(':scope > .sce-rec-badge, .sce-rec-host > .sce-rec-badge');
-      if (!m) { if (badge) badge.remove(); continue; }
-      const e = S.entries(m[1]);
-      const any = e.SC || e.SCVR;
-      if (!any) { if (badge) badge.remove(); continue; }
+    const none = !S || !S.models || !S.models.length; // nothing on the recorder: no cards to mark
+    if (none && !document.querySelector('.sce-rec-badge')) return;
+    for (const card of document.querySelectorAll(CARD)) {
+      const link = cardLink(card);
+      let badge = card.querySelector('.sce-rec-badge');
+      const e = link && !none ? S.entries(link.name) : {};
+      if (!(e.SC || e.SCVR)) { if (badge) badge.remove(); continue; }
       const live = !!((e.SC && e.SC.recording) || (e.SCVR && e.SCVR.recording));
-      const host = a.parentElement || card;
-      if (!badge) { badge = el('span', 'sce-rec-badge'); host.classList.add('sce-rec-host'); host.append(badge); }
-      const text = live ? '● REC' : 'REC';
-      if (badge.textContent !== text) badge.textContent = text;
+      const host = link.a.parentElement || card;
+      if (!badge) badge = el('span', 'sce-badge sce-rec-badge', 'REC');
+      placeBadge(host, badge);
       badge.classList.toggle('on', live);
-      badge.title = live ? 'Recording on StreaMonitor now' : 'On the recorder, waiting for her stream';
+      const title = live ? 'Recording on StreaMonitor now' : 'On the recorder, waiting for her stream';
+      if (badge.title !== title) badge.title = title;
     }
   }
-  // ---------- DRM lock on the site's own model cards ----------
-  // A lock on the cards of models whose stream we have seen come in under DRM.
   // The listings carry no DRM flag, so this marks only what was actually seen
   // while watching, never a guess.
   function paintDrmBadges() {
     const seen = SCE.drmSeen;
-    if (!seen || !seen.size) return;
-    for (const card of document.querySelectorAll('[data-testid="model-list-item"], .model-list-item')) {
-      const a = card.querySelector('a[href^="/"]');
-      const m = a && /^\/([A-Za-z0-9_-]{3,})\/?$/.exec(a.getAttribute('href') || '');
-      const host = (a && a.parentElement) || card;
-      let badge = host.querySelector(':scope > .sce-drm-badge');
-      if (!(m && seen.has(m[1].toLowerCase()))) { if (badge) badge.remove(); continue; }
+    if ((!seen || !seen.size) && !document.querySelector('.sce-drm-badge')) return;
+    for (const card of document.querySelectorAll(CARD)) {
+      const link = cardLink(card);
+      let badge = card.querySelector('.sce-drm-badge');
+      if (!(link && seen && seen.has(link.name.toLowerCase()))) { if (badge) badge.remove(); continue; }
+      const host = link.a.parentElement || card;
       if (!badge) {
-        badge = el('span', 'sce-drm-badge', '🔒 DRM');
+        badge = el('span', 'sce-badge sce-drm-badge');
+        badge.innerHTML = ICON_LOCK; // static markup defined above: a 20px square, like the site's own icon badges
+        badge.setAttribute('aria-label', 'DRM');
         badge.title = 'Seen streaming under DRM: the site plays it, but it cannot be recorded, captured or opened in our own players';
-        host.classList.add('sce-rec-host');
-        host.append(badge);
       }
+      placeBadge(host, badge, true);
     }
   }
+
+  // ---------- income tab ----------
+  // The performer's money picture as a tab of the chat: tips → payout → her
+  // cut, where your money goes, tip menu and rates.
   function ensureIncome() {
-    // An "Income" tab in the site's own chat tab bar (Public · Private · users),
-    // whose content takes the chat area while it is open, exactly like the
-    // site's tabs. Any site tab click closes it again.
     const nav = document.querySelector('.model-chat-nav');
     const wrapper = nav && nav.closest('.model-chat-wrapper');
     const id = SCE.currentModelId;
     if (!nav || !wrapper || !id || !SCE.performer) { if (incomeBox) { incomeBox.remove(); incomeBox = null; } if (incomeTab) { incomeTab.remove(); incomeTab = null; } return; }
-    if (incomeTab && incomeTab.isConnected && incomeTab.parentElement === nav) placeTabs(nav); // the site re-renders its tabs: stay in front of "…"
     if (!incomeTab || !incomeTab.isConnected || incomeTab.parentElement !== nav) {
-      incomeTab = el('div', 'model-chat-nav-item sce-income-tab');
-      incomeTab.setAttribute('role', 'tab'); incomeTab.tabIndex = 0;
-      incomeTab.append(el('span', 'model-chat-nav-item-label', 'Income'));
-      incomeTab.title = 'Her income while you watched: payout and what she keeps';
-      incomeTab.addEventListener('click', e => { e.stopPropagation(); setIncomeOpen(!incomeOpen); });
-      incomeTab.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setIncomeOpen(!incomeOpen); } });
-      placeTabs(nav); // before the site's "…" settings button, never over it
-      if (!nav.dataset.sceIncomeNav) {
-        nav.dataset.sceIncomeNav = '1';
-        nav.addEventListener('click', e => { if (!e.target.closest('.sce-income-tab')) setIncomeOpen(false); });
-      }
+      if (incomeTab) incomeTab.remove();
+      incomeTab = makeTab('sce-income-tab', ICON_INCOME, 'Income', 'Her income while you watched: payout and what she keeps', () => setIncomeOpen(!incomeOpen));
+      watchNav(nav);
+      incomeKey = '';
     }
+    placeTabs(nav); // the site re-renders its tabs: stay in front of "…", never over it
     if (!incomeBox || !incomeBox.isConnected) {
       incomeBox = el('section', 'sce-income sce-incometab');
       incomeBox.setAttribute('role', 'tabpanel'); incomeBox.setAttribute('aria-label', 'Performer income');
@@ -868,15 +1561,14 @@
       incomeKey = '';
     }
     if (incomeBox.parentElement !== wrapper) wrapper.append(incomeBox);
-    const navH = Math.round(nav.getBoundingClientRect().height) || 44;
-    if (incomeBox.style.getPropertyValue('--sce-nav') !== navH + 'px') incomeBox.style.setProperty('--sce-nav', navH + 'px');
+    applyOffsets(incomeBox, nav, wrapper);
     // opaque, in the chat's own colour: the panel must hide the chat under it
     let bg = '';
     for (let n = wrapper; n && n !== document.documentElement && !bg; n = n.parentElement) {
       const c = getComputedStyle(n).backgroundColor;
       if (c && c !== 'transparent' && !/rgba\(\d+, \d+, \d+, 0\)/.test(c)) bg = c;
     }
-    bg = bg || '#1b1b1f';
+    bg = bg || '#262626';
     if (incomeBox.style.getPropertyValue('--sce-bg') !== bg) incomeBox.style.setProperty('--sce-bg', bg);
     setIncomeOpen(incomeOpen);
     if (!incomeInfo || incomeInfo.modelId !== String(id)) {
@@ -891,50 +1583,47 @@
     if (!incomeBox || !incomeInfo) return;
     const m = SCE.counter.models[incomeInfo.modelId];
     const sh = SCE.share(incomeInfo.modelId);
-    const key = JSON.stringify([incomeInfo.loaded, incomeInfo.name, m && [m.room, m.mine, m.count, Object.keys(m.tippers).length], sh, SCE.settings.showShares,
+    const key = JSON.stringify([incomeInfo.loaded, incomeInfo.name, m && [m.room, m.mine, m.count, Object.keys(m.tippers).length, m.since, m.awaySec, m.showSec], sh, SCE.settings.showShares,
       SCE.settings.tokenUsd, SCE.settings.tokenCostUsd, SCE.room.tipMenu && SCE.room.tipMenu.length, SCE.room.rates, SCE.room.privates, SCE.room.modelId]);
     if (key === incomeKey) return;
     incomeKey = key;
     if (SCE.room.modelId === incomeInfo.modelId && SCE.room.tipMenu && SCE.room.tipMenu.length && !incomeInfo.menu.length) incomeInfo.menu = SCE.room.tipMenu.slice();
     if (incomeTab) {
-      const label = incomeTab.querySelector('.model-chat-nav-item-label');
-      label.textContent = m && m.room ? `Income · ${SCE.fmt.kept(m.room, incomeInfo.modelId)}` : 'Income';
+      // what she kept of the room's tips rides on the tab, as the site's own
+      // viewer count does on its users tab
+      setText(incomeTab.querySelector('.sce-tab-count'), m && m.room ? SCE.fmt.kept(m.room, incomeInfo.modelId) : '');
+      if (incomeTab.parentElement) placeTabs(incomeTab.parentElement); // the figure changed: measure again
     }
     SCE.performer.render(incomeBody, incomeInfo, { side: true });
   }
 
   // ---------- DM header: media gallery ----------
-  // Two places show a conversation: the standalone messenger (its own header)
-  // and the room's "Private" tab (the Public / Private tab bar).
+  // The standalone messenger has its own header, and "Media" is a button in
+  // it. In a room the same gallery is an entry of the room menu, so nothing is
+  // squeezed into the "Private" tab.
   let mediaBtns = [];
   function ensureMessenger(full) {
     // nothing moved and the button is where it belongs: no need to look again
     if (!full && mediaBtns.length && mediaBtns.every(b => b.isConnected) === !!SCE.media.state.peerId) return;
-    // in the room, sit inside the "Private" tab label so it flows with the tab bar
-    const privateTab = [...document.querySelectorAll('.model-chat-nav-item-wrapper')]
-      .find(w => /^\s*(private|privato|privé|privado)\b/i.test(w.textContent));
-    const hosts = [
-      ...document.querySelectorAll('.messenger-chat-header'),
-      ...(privateTab ? [privateTab] : []),
-    ];
-    for (const stray of document.querySelectorAll('.model-chat-nav > .sce-media')) stray.remove();
+    for (const stray of document.querySelectorAll('.model-chat-nav .sce-media')) stray.remove();
     const known = !!SCE.media.state.peerId;
-    for (const host of hosts) {
+    for (const host of document.querySelectorAll('.messenger-chat-header')) {
       let b = host.querySelector(':scope > .sce-media');
       if (!known) { if (b) b.remove(); continue; }
       if (b) continue;
-      b = button('sce-btn sce-sm sce-media', 'Media', () => SCE.ui.openGallery(), 'Photos and videos of this conversation');
+      b = button('sce-btn sce-media', '', () => SCE.ui.openGallery(), 'Photos and videos of this conversation');
+      b.innerHTML = ICON_MEDIA; // static markup defined above
+      b.append(el('span', '', 'Media'));
+      b.setAttribute('aria-label', 'Photos and videos of this conversation');
       host.append(b);
     }
     mediaBtns = [...document.querySelectorAll('.sce-media')];
     paintMessenger();
   }
-  // Which conversation is this button sitting in? In the room it is the model
-  // whose room you are in; in a messenger window it is whoever that window is
-  // for. The count only belongs on the button when the loaded conversation is
-  // that one — otherwise it is somebody else's number.
+  // Which conversation is this button sitting in? In a messenger window it is
+  // whoever that window is for. The count only belongs on the button when the
+  // loaded conversation is that one — otherwise it is somebody else's number.
   function hostPeer(b) {
-    if (b.closest('.model-chat-nav, .model-chat-nav-item-wrapper')) return SCE.currentModelId ? String(SCE.currentModelId) : null;
     const head = b.closest('.messenger-chat-header');
     if (!head) return '*';
     // a messenger window shows the conversation the site has loaded, so its
@@ -962,6 +1651,7 @@
       s.textContent = String(n);
       b.title = 'Photos and videos of this conversation';
     }
+    if (menu) renderMenu();
   }
 
   // ---------- room users tab: full audience breakdown ----------
@@ -1026,163 +1716,20 @@
   }
 
   // ---------- room chat: repeated-message filter ----------
-  let spamBtns = [];
-  function ensureChat(full) {
-    // the switch is still in the chat composer: skip the scan
-    if (!full && spamBtns.length && spamBtns.every(b => b.isConnected)) return;
-    const hosts = document.querySelectorAll('.model-chat-controls__chat-settings, .model-chat-controls');
-    const seen = new Set();
-    for (const host of hosts) {
-      // prefer the settings slot; skip the outer container when the slot exists inside it
-      if (host.classList.contains('model-chat-controls') && host.querySelector('.model-chat-controls__chat-settings')) continue;
-      // the filter is for the public room chat, not the private conversation composer
-      if (host.closest('.messenger-chat, .model-chat-private, [class*="private"]')) continue;
-      const input = host.querySelector('textarea, input[type="text"], [contenteditable]');
-      if (input && /private|privat/i.test(input.getAttribute('placeholder') || '')) continue;
-      seen.add(host);
-      if (host.querySelector(':scope > .sce-spam')) continue;
-      const b = button('sce-btn sce-sm sce-spam', '', () => SCE.setSetting('spamFilter', !SCE.settings.spamFilter),
-        'Hide messages that are pasted over and over');
-      b.append(el('span', 'sce-led'), el('span', 'sce-spam-label'));
-      b.setAttribute('role', 'switch');
-      host.append(b);
-    }
-    spamBtns = [...document.querySelectorAll('.sce-spam')];
-    paintChat();
+  // The switch is an entry of the room menu (and of the panel); the composer
+  // keeps all of its width for the site's own controls. A switch left there by
+  // an earlier build is taken out.
+  function ensureChat() {
+    for (const old of document.querySelectorAll('.model-chat-controls .sce-spam, .model-chat-controls__chat-settings .sce-spam')) old.remove();
   }
-  function paintChat() {
-    const on = !!SCE.settings.spamFilter;
-    const n = SCE.spamHidden || 0;
-    for (const b of spamBtns) {
-      b.classList.toggle('sce-on', on);
-      b.setAttribute('aria-checked', String(on));
-      b.querySelector('.sce-spam-label').textContent = on ? (n ? `Repeats hidden · ${n}` : 'Repeats hidden') : 'Repeats shown';
-    }
-  }
+  function paintChat() { if (menu) renderMenu(); }
 
-  // ---------- player: health pill, stats, controls ----------
-  let hud = null, hudFor = null, pill, pillDot, pillText, statsBox, speedBtn;
-
-  function buildHud() {
-    const V = SCE.video;
-    const h = el('div', 'sce-hud');
-    pill = button('sce-pill', '', () => { V.expanded = !V.expanded; h.classList.toggle('sce-open', V.expanded); }, 'Stream details');
-    pillDot = el('span', 'sce-dot sce-idle');
-    pillText = el('span');
-    pill.append(pillDot, pillText);
-    pill.setAttribute('aria-live', 'polite');
-
-    const tools = el('div', 'sce-tools');
-    speedBtn = button('', '1×', () => V.cycleSpeed(), 'Playback speed');
-    tools.append(
-      button('', 'Go live', () => V.toLive(), 'Jump to the newest moment of the stream'),
-      speedBtn,
-      button('', 'Pop out', () => V.pip(), 'Picture-in-picture'),
-      button('', 'Screenshot', () => V.shot(), 'Save the current frame'),
-      button('', 'Adjust', () => h.classList.toggle('sce-adjusting'), 'Brightness, contrast, colour'));
-
-    statsBox = el('div', 'sce-stats');
-
-    const adjust = el('div', 'sce-adjust');
-    const f = Object.assign({ b: 100, c: 100, s: 100 }, SCE.settings.videoFilter);
-    const sliders = {};
-    for (const [key, label] of [['b', 'Brightness'], ['c', 'Contrast'], ['s', 'Colour']]) {
-      const row = el('label', '', label);
-      const input = el('input');
-      input.type = 'range'; input.min = '50'; input.max = '200'; input.step = '5'; input.value = String(f[key]);
-      input.addEventListener('input', () => {
-        f[key] = Number(input.value);
-        SCE.settings.videoFilter = Object.assign({}, f);
-        V.applyFilter();
-      });
-      input.addEventListener('change', () => SCE.setSetting('videoFilter', Object.assign({}, f)));
-      sliders[key] = input;
-      row.append(input);
-      adjust.append(row);
-    }
-    adjust.append(button('', 'Reset', () => {
-      for (const k of ['b', 'c', 's']) { f[k] = 100; sliders[k].value = '100'; }
-      SCE.setSetting('videoFilter', { b: 100, c: 100, s: 100 });
-    }));
-
-    h.append(pill, tools, statsBox, adjust);
-    // keep clicks on our controls from reaching the player underneath
-    for (const type of ['mousedown', 'mouseup', 'dblclick', 'pointerdown']) h.addEventListener(type, e => e.stopPropagation());
-    return h;
-  }
-
-  function hostFor(v) {
-    // the nearest positioned ancestor that is about the size of the video
-    const vr = v.getBoundingClientRect();
-    let p = v.parentElement;
-    for (let i = 0; p && i < 4; i++, p = p.parentElement) {
-      const pr = p.getBoundingClientRect();
-      const similar = Math.abs(pr.width - vr.width) < vr.width * 0.5;
-      if (getComputedStyle(p).position !== 'static' && similar) return p;
-    }
-    // nothing positioned nearby: make the direct parent the anchor
-    const parent = v.parentElement;
-    if (parent && getComputedStyle(parent).position === 'static') parent.style.position = 'relative';
-    return parent;
-  }
-
+  // ---------- player: stream health and tools ----------
+  // Nothing of ours is laid over the picture: the health dot and the short
+  // status are on the room button, the details and the tools in its menu.
   function paintHud() {
-    const V = SCE.video;
-    const v = V && V.el, st = V && V.stats;
-    if (!v || !st || !SCE.settings.videoHud) {
-      if (hud) { hud.remove(); hud = null; hudFor = null; }
-      return;
-    }
-    // the stream details belong with the other things we add to the player,
-    // in its own control row; only without one do they sit on the picture
-    const row = SCE.player && SCE.player.row && SCE.player.row();
-    const host = (row && row.isConnected) ? row : hostFor(v);
-    if (!host) return;
-    if (!hud || hudFor !== v || hud.parentElement !== host) {
-      if (hud) hud.remove();
-      hud = buildHud(); hudFor = v;
-      hud.classList.toggle('sce-open', V.expanded);
-      if (host === row) host.insertBefore(hud, host.firstChild); else host.append(hud);
-    }
-    pillDot.className = 'sce-dot sce-' + st.tone;
-    const res = st.height ? `${st.height}p` : '';
-    const drm = SCE.room && SCE.room.drm && SCE.room.drm.on ? SCE.room.drm : null;
-    pillText.textContent = [st.state, res, st.fps ? `${st.fps} fps` : '', drm ? '🔒 DRM' : ''].filter(Boolean).join(' · ');
-    hud.classList.toggle('sce-alert', st.tone === 'bad' || st.tone === 'warn');
-    hud.classList.toggle('sce-drm', !!drm);
-    const tip = drm ? `This stream is DRM-protected${drm.keySystem ? ' (' + drm.keySystem + ')' : ''}. The site plays it, but it cannot be recorded, captured or opened in our own VR player.` : 'Stream details';
-    if (pill.title !== tip) pill.title = tip;
-    speedBtn.textContent = `${st.rate}×`;
-
-    if (V.expanded) {
-      const rows = [
-        ['Status', st.state],
-        ['Resolution', st.width ? `${st.width}×${st.height}` : '–'],
-        ['Frame rate', st.fps ? `${st.fps} fps` : '–'],
-        ['Dropped frames', st.frames ? `${st.dropped} of ${st.frames}` : '–'],
-        ['Buffer ahead', `${st.buffer.toFixed(1)} s`],
-        ['Behind live', `${st.behind.toFixed(1)} s`],
-        ['Incoming', st.kbps ? `${st.kbps >= 1000 ? (st.kbps / 1000).toFixed(1) + ' Mbit/s' : st.kbps + ' kbit/s'}` : (st.segments ? 'receiving' : '–')],
-        ['Last data', st.sinceData < 1.5 ? 'now' : `${st.sinceData.toFixed(0)} s ago`],
-        ['Speed', `${st.rate}×`],
-      ];
-      // Age, when the room gave us one. An exact year if the server has it, the
-      // band's range (e.g. 22–29) when it only tags a band, both when it has
-      // both. Shown only when there is something real to show.
-      if (drm) rows.push(['Protection', 'DRM' + (drm.keySystem ? ` · ${drm.keySystem}` : '') + (drm.via ? ` (${drm.via})` : '')]);
-      const a = SCE.room && SCE.room.age;
-      if (a && (a.exact || a.lo)) {
-        const range = a.lo ? `${a.lo}–${a.hi}` : '';
-        const txt = a.exact ? (range ? `${a.exact} (${range})` : `${a.exact}`) : range;
-        rows.push(['Age', txt + (a.exact ? '' : ' · band')]);
-      }
-      statsBox.textContent = '';
-      for (const [k, val] of rows) {
-        const row = el('div');
-        row.append(el('span', '', k), el('span', '', val));
-        statsBox.append(row);
-      }
-    }
+    paintRoom();
+    if (menu) renderMenu();
   }
 
   // ---------- header / player balance in dollars ----------
@@ -1282,10 +1829,22 @@
         out = SCE.fmt.withCut(a, SCE.currentModelId);
         if (sh) title += ` · payout ${SCE.fmt.dollars(a)} · ${sh.name || 'she'} keeps ${sh.pct}% = ${SCE.fmt.cut(a, SCE.currentModelId)}`;
       }
+      // The private button sits in the room bar, which has no width to spare
+      // on a phone: where the longer "price → her cut" would push the site's
+      // buttons out of the bar, the price alone is shown.
+      const inBar = !m[3] && out !== SCE.fmt.usd(a) && node.closest('.view-cam-controls-wrapper');
+      if (inBar && node.dataset.sceShort === String(inBar.clientWidth)) out = SCE.fmt.usd(a);
       if (node.dataset.sceBare != null && t.nodeValue === out) continue;
       node.dataset.sceBare = orig;
       node.title = title;
       t.nodeValue = out;
+      if (inBar && out !== SCE.fmt.usd(a)) {
+        const wr = inBar.getBoundingClientRect();
+        const spills = inBar.scrollWidth > inBar.clientWidth + 1 ||
+          [...inBar.querySelectorAll('button')].some(k => k.getClientRects().length && k.getBoundingClientRect().right > wr.right + 1);
+        if (spills) { node.dataset.sceShort = String(inBar.clientWidth); t.nodeValue = SCE.fmt.usd(a); }
+        else delete node.dataset.sceShort;
+      }
     }
   }
 
@@ -1304,7 +1863,12 @@
     // hash and get renamed, so each one is matched by the component name as
     // well as the older class it used to have.
     const card = (...names) => names.flatMap(n => [`.messages .message:has([class*="${n}"])`, `.messages [class*="${n}"]`]);
-    if (s.hideChatAppCards) sel.push(...card('ActionMessage'), '.messages .message.m-bg-action');
+    // (her tip-menu rows come in the same "action" wrapper as the app cards:
+    // they have a setting of their own, so they are left out of this one)
+    const menuRow = ':not([class*="menu-announce"]):not(:has([class*="PublicMenuAnnouncementMessage"]))';
+    if (s.hideChatAppCards) sel.push(`.messages .message:has([class*="ActionMessage"])${menuRow}`,
+      `.messages [class*="ActionMessage"]${menuRow}`, `.messages .message.m-bg-action${menuRow}`);
+    if (s.hideChatMenuAnnounce) sel.push('.messages .message[class*="menu-announce"]');
     if (s.hideChatToyLines) sel.push(...card('lovense-tip-message', 'LovenseMessage'),
       '.messages .message:has(.toy-message)', '.messages .message:has(.lovense-toy-message-text)');
     if (s.hideChatGoalCards) sel.push(...card('GoalUpdatedMessage'), '.messages .message.m-bg-goal-v2');
@@ -1388,21 +1952,23 @@
     const batch = roots.size ? [...roots].filter(n => n.isConnected) : null;
     roots = new Set();
     try {
+      if (full) probeTheme();
       I.anchored = ensureHeader();
       ensureFind();
-      ensureRec();
-      ensureStats();
+      ensureRoom();
+      ensureMenuTab();
       ensureIncome();
       ensureRecTab();
+      ensureMediaTab();
       ensureMessenger(full);
       ensureCleaner();
-      ensurePrivate();
       // these two walk the message lists, so they run on the slow pass or when
       // something new actually arrived
       if (full || (batch && batch.length) || rowsDirty) { hideMassNodes(); hideEmptyDays(); hideMassRows(); translateSoon(); }
-      ensureChat(full);
+      if (full) ensureChat();
       ensureAudience();
       if (SCE.player) SCE.player.tick();
+      if (menu) renderMenu();
       if (full) {
         paintRecBadges();
         paintDrmBadges();
@@ -1414,7 +1980,6 @@
         convertBalances(batch);
         convertBare(batch);
         // a listing that just loaded more cards needs its recorder marks
-        const CARD = '[data-testid="model-list-item"], .model-list-item';
         if (batch.some(n => n.matches(CARD) || n.querySelector(CARD))) { paintRecBadges(); paintDrmBadges(); }
       }
     } catch (e) { console.error('[SCE]', e); }
@@ -1444,11 +2009,15 @@
     I.sweepSoon();
   }
 
+  // the room menu, for the panel and the keyboard
+  I.menu = { toggle: () => toggleMenu(), close: () => closeMenu(), isOpen: () => !!menu };
+
   I.start = () => {
     const style = el('style');
     style.id = 'sce-inline-css';
-    style.textContent = CSS + (SCE.performer ? SCE.performer.CSS + SCE.performer.LIGHT_CSS : '');
+    style.textContent = CSS + (SCE.performer ? SCE.performer.CSS + SCE.performer.LIGHT_CSS : '') + CSS_AFTER;
     document.documentElement.append(style);
+    probeTheme();
     applyBlur();
     applyAppCss();
     if (SCE.player) SCE.player.start();
@@ -1458,6 +2027,8 @@
     document.addEventListener('pointerover', onPeekOver, { passive: true });
     document.addEventListener('pointerout', onPeekOut, { passive: true });
     document.addEventListener('visibilitychange', () => { if (document.hidden) peekStop(); });
+    // a turned phone or a resized window changes which way the tab bar runs
+    window.addEventListener('resize', () => { fitKey = ''; I.sweepSoon(); });
     // childList only: text changes are the chat scrolling by, and nothing we
     // attach depends on them (the money converter has its own observer)
     new MutationObserver(onDomMutations).observe(document.body, { childList: true, subtree: true });
@@ -1468,22 +2039,23 @@
     SCE.on('counter', () => convertBalances(null));
     SCE.on('model', paintStats);
     SCE.on('show', paintStats);
-    SCE.on('show', () => { ensurePrivate(); paintPrivate(); });
+    SCE.on('show', () => { if (menu) renderMenu(); });
     SCE.on('counter', paintIncome);
     SCE.on('show', () => { if (incomeOpen) { incomeKey = ''; paintIncome(); } });
     SCE.on('room', paintIncome);
     SCE.on('model', ensureIncome);
     SCE.on('settings', paintIncome);
     SCE.on('spam', paintChat);
-    SCE.on('media', () => { ensureMessenger(true); paintMessenger(); });
-    SCE.on('room', () => { audienceKey = ''; ensureAudience(); });
-    SCE.on('streamon', paintRec);
-    SCE.on('model', paintRec);
+    SCE.on('media', () => { ensureMessenger(true); paintMessenger(); ensureMediaTab(); });
+    SCE.on('room', () => { audienceKey = ''; ensureAudience(); paintRoom(); if (menu) renderMenu(); });
+    SCE.on('streamon', () => { paintRoom(); if (menu) renderMenu(); });
+    SCE.on('model', () => { paintRoom(); if (menu) renderMenu(); });
     SCE.on('streamon', () => { paintRecTab(); paintRecBadges(); });
     SCE.on('drmSeen', () => paintDrmBadges());
     SCE.on('model', () => { recKey = ''; paintRecTab(); });
     SCE.on('counter', () => { audienceKey = ''; paintAudience(); });
     SCE.on('video', paintHud);
+    SCE.on('player', () => { if (menu) renderMenu(); });
     SCE.on('settings', () => { applyBlur(); applyAppCss(); paintHeader(); paintStats(); paintChat(); convertBalances(null); convertBare(null); paintHud();
       applyMassCss(); if (SCE.settings.hideMassInThread) { hideMassNodes(); hideEmptyDays(); } else restoreMassNodes();
       if (SCE.settings.translate) translateSoon(); else clearTranslations();

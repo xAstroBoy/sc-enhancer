@@ -18,7 +18,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [macos-13, macos-14, macos-15, macos-latest]
+        # macos-13/14 sat queued until the 24 h limit on every run, so they're
+        # out; 15 built fine, latest (Xcode 26) is kept as the forward check.
+        runner: [macos-15, macos-latest]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
     steps:
@@ -27,7 +29,7 @@ jobs:
       - name: Prepare the Safari manifest
         run: |
           rm -rf /tmp/sce && mkdir -p /tmp/sce
-          cp -R extension/src extension/vendor extension/finder.html extension/performer.html extension/icon.png /tmp/sce/
+          cp -R extension/src extension/vendor extension/finder.html extension/performer.html extension/icon.png extension/icon-128.png /tmp/sce/
           cp extension/manifest.safari.json /tmp/sce/manifest.json
           ls -R /tmp/sce | head -50
 
@@ -35,7 +37,7 @@ jobs:
         run: |
           xcrun safari-web-extension-converter /tmp/sce \
             --project-location /tmp/xc --app-name "SC Enhancer" \
-            --bundle-identifier local.sc-enhancer --ios-only --no-open --no-prompt --copy-resources --force
+            --bundle-identifier local.SC-Enhancer --ios-only --no-open --no-prompt --copy-resources --force
           ls "/tmp/xc/SC Enhancer"
           xcodebuild -list -project "/tmp/xc/SC Enhancer/SC Enhancer.xcodeproj"
 

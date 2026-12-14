@@ -46,10 +46,51 @@
   }
 
   // ---------- giveaway (lottery) ----------
+  // This tab enters and claims from the page itself. The extension's background
+  // does the same on its alarm when no tab is around; both stamp their attempts
+  // in the shared record (`lottery` in storage), so neither repeats the other.
+  const LOT_MAX_ENTER = 6, LOT_MAX_CLAIM = 8; // the same limits as background.js
+  const lotTab = Math.random().toString(36).slice(2, 10);
+  // the background keeps the status log the Giveaway tab shows, and owns the browser notifications
+  const toBg = msg => { try { const p = SCE.ext.runtime.sendMessage(msg); if (p && p.catch) p.catch(() => {}); } catch (e) {} };
+  const lotLog = (text, bad) => toBg({ type: 'lotteryLog', text, bad: !!bad });
+
+  // Giveaway toasts wait until the panel is mounted and the tab is being looked
+  // at: a toast shown in a background tab is gone before anyone sees it.
+  const lotToasts = [];
+  function flushLotToasts() {
+    if (document.visibilityState !== 'visible') return;
+    while (lotToasts.length) {
+      const t = lotToasts[0];
+      if (Date.now() - t.at > 15 * 60e3) { lotToasts.shift(); continue; }
+      if (!SCE.toast || !SCE.toast(t.text, t.kind)) { setTimeout(flushLotToasts, 1500); return; } // not mounted yet
+      lotToasts.shift();
+    }
+  }
+  function lotToast(text, kind) { lotToasts.push({ text, kind, at: Date.now() }); flushLotToasts(); }
+  document.addEventListener('visibilitychange', flushLotToasts);
+
+  // Something happened to a giveaway: say it here and in every other open tab.
+  const lotSaid = new Set();
+  function announce(id, kind, text, tone) {
+    lotSaid.add(`${id}:${kind}`);
+    lotToast(text, tone);
+    SCE.storage.set('lotteryEvent', { at: Date.now(), id: String(id), kind, text, tone: tone || '', from: lotTab });
+  }
+  // …and hear it from the background or another tab
+  function onLotteryEvent(ev) {
+    if (!ev || ev.from === lotTab || !ev.text || Date.now() - (ev.at || 0) > 15 * 60e3) return;
+    const key = `${ev.id}:${ev.kind}`;
+    if (lotSaid.has(key)) return;
+    lotSaid.add(key);
+    lotToast(ev.text, ev.tone);
+  }
+
   const L = (SCE.lottery = {
     cur: null,        // { id, applyEndedAt, claimEndedAt, status, winnerIds }
     entered: null,    // true / false / null (unknown)
-    store: {},        // id -> { id, t, entered, enterTried, won, claimTries, claimed }
+    store: {},        // id -> { id, t, entered, enterTried, enterTries, enterAt, enterErr, won, claimTries, claimAt, claimErr, claimed, by }
+    manual: false,    // the last enter / claim was asked for by hand
     rec() {
       const id = L.cur && String(L.cur.id);
       return (id && L.store[id]) || { claimTries: 0 };
@@ -70,21 +111,25 @@
     poll() { SCE.toPage('lotteryPoll', null); },
     async enter(manual) {
       if (!L.cur) return;
-      await L.patch({ enterTried: true });
-      SCE.toPage('lotteryEnter', { lotteryId: L.cur.id });
+      const id = L.cur.id;
+      L.manual = !!manual;
+      await L.patch({ enterTried: true, enterTries: (L.rec().enterTries || 0) + 1, enterAt: Date.now() }, id);
+      SCE.toPage('lotteryEnter', { lotteryId: id });
       if (manual) SCE.toast('Entering the giveaway…');
     },
     async claim(manual) {
       if (!L.cur) return;
+      const id = L.cur.id;
+      L.manual = !!manual;
       const tries = (L.rec().claimTries || 0) + 1;
-      await L.patch({ claimTries: tries, won: true });
-      SCE.toPage('lotteryClaim', { lotteryId: L.cur.id });
+      await L.patch({ claimTries: tries, claimAt: Date.now(), won: true }, id);
+      SCE.toPage('lotteryClaim', { lotteryId: id });
       if (manual) SCE.toast('Claiming the prize…');
     },
-    // read-modify-write the record of the current giveaway
-    async patch(fields) {
-      if (!L.cur) return;
-      const id = String(L.cur.id);
+    // read-modify-write the record of a giveaway (the current one unless told)
+    async patch(fields, forId) {
+      if (forId == null && !L.cur) return;
+      const id = String(forId != null ? forId : L.cur.id);
       const store = (await SCE.storage.get('lottery')) || {};
       store[id] = Object.assign({ id, t: Date.now(), claimTries: 0 }, store[id], fields);
       const ids = Object.keys(store).sort((a, b) => Number(b) - Number(a));
@@ -105,24 +150,36 @@
       const rec = L.rec();
       const now = Date.now();
       const s = SCE.settings;
+      const id = L.cur.id;
       if (L.won() && now < Date.parse(L.cur.claimEndedAt)) {
-        if (!rec.won) await L.patch({ won: true });
-        if (s.lotteryAutoClaim && (rec.claimTries || 0) < 3) {
-          SCE.toast('You won the giveaway. Claiming the prize…', 'good');
-          await L.claim(false);
+        if (!rec.won) await L.patch({ won: true }, id);
+        const tries = rec.claimTries || 0;
+        if (s.lotteryAutoClaim) {
+          // one try, then again on the next checks (every minute, and on the site's own pushes)
+          if (tries < LOT_MAX_CLAIM && now - (rec.claimAt || 0) > 15e3) {
+            if (!tries) lotToast(`You won giveaway #${id}. Claiming the prize…`, 'good');
+            await L.claim(false);
+          }
+        } else if (!rec.wonNotified) {
+          await L.patch({ wonNotified: true }, id);
+          toBg({ type: 'lotteryNotify', kind: 'won', id: String(id) });
+          announce(id, 'won', `You won giveaway #${id}. Claim the prize in the Giveaway tab.`, 'good');
         }
-      } else if (s.lotteryAutoEnter && L.entered === false && !rec.enterTried &&
-                 now < Date.parse(L.cur.applyEndedAt)) {
-        SCE.toast(`Entering giveaway #${L.cur.id} for you…`);
-        await L.enter(false);
+      } else if (s.lotteryAutoEnter && L.entered === false && now < Date.parse(L.cur.applyEndedAt)) {
+        // A failed try is not the end: it is repeated, spaced out, up to the limit.
+        // (It used to be tried once per giveaway, by whoever got there first.)
+        const tries = rec.enterTries || 0;
+        if (tries < LOT_MAX_ENTER && now - (rec.enterAt || 0) >= (tries ? Math.min(tries, 4) * 50e3 : 0)) await L.enter(false);
       }
     } finally { deciding = false; }
   }
 
-  let drawTimer = 0;
+  let drawTimer = 0, beatAt = 0;
   function onLottery(data) {
     const changedId = !L.cur || String(L.cur.id) !== String(data.id);
     if (changedId) { L.entered = null; L.flags = null; }
+    // tell the background this tab is alive and looking, so it lets us go first
+    if (Date.now() - beatAt > 30e3) { beatAt = Date.now(); SCE.storage.set('lotteryTab', { at: beatAt }); }
     L.cur = {
       id: data.id, applyEndedAt: data.applyEndedAt, claimEndedAt: data.claimEndedAt,
       status: data.status, winnerIds: data.winnerIds || [],
@@ -137,21 +194,40 @@
     decide();
   }
 
-  function onLotteryResult(r) {
+  async function onLotteryResult(r) {
+    const id = String(r.lotteryId);
+    const isCur = !!L.cur && String(L.cur.id) === id;
+    const err = r.error || `HTTP ${r.status}`;
+    const manual = L.manual;
+    L.manual = false;
     if (r.action === 'claim') {
       if (r.ok) {
-        L.patch({ claimed: true, won: true });
-        SCE.toast('Giveaway prize claimed.', 'good');
+        await L.patch({ claimed: true, won: true, claimErr: '', by: 'tab' }, id);
+        announce(id, 'claimed', `You won giveaway #${id}. The prize was claimed for you.`, 'good');
+        toBg({ type: 'lotteryNotify', kind: 'claimed', id });
+        lotLog(`#${id}: won, prize claimed (open tab)`);
       } else {
-        SCE.toast(`Could not claim the giveaway prize (${r.error || r.status}). Open the Giveaway tab to retry.`, 'bad');
+        const rec = L.store[id] || {};
+        const first = !rec.wonNotified;
+        await L.patch({ claimErr: err, wonNotified: true }, id);
+        lotLog(`#${id}: won; claiming failed, try ${rec.claimTries || 1} of ${LOT_MAX_CLAIM} (${err})`, true);
+        if (first) toBg({ type: 'lotteryNotify', kind: 'claimFailed', id, error: err });
+        if (first || manual) lotToast(`Could not claim the prize of giveaway #${id} (${err}). It is tried again every minute; the Giveaway tab has a Claim button.`, 'bad');
       }
     } else if (r.action === 'enter') {
       if (r.ok) {
-        L.entered = true; L.flags = { isWinner: !!r.isWinner, claimed: !!r.claimed };
-        L.patch({ entered: true }); SCE.toast('You are in the giveaway.', 'good');
+        if (isCur) { L.entered = true; L.flags = { isWinner: !!r.isWinner, claimed: !!r.claimed }; }
+        await L.patch({ entered: true, enterErr: '', by: 'tab' }, id);
+        announce(id, 'entered', `Entered giveaway #${id}`, 'good');
+        lotLog(`Entered giveaway #${id} (open tab)`);
         if (r.isWinner) decide();
+      } else {
+        const rec = L.store[id] || {};
+        const tries = rec.enterTries || 1;
+        await L.patch({ enterErr: err }, id);
+        lotLog(`#${id}: entering failed, try ${tries} of ${LOT_MAX_ENTER} (${err})`, true);
+        if (tries === 1 || manual) lotToast(`Could not enter giveaway #${id} (${err}). It is tried again shortly.`, 'bad');
       }
-      else SCE.toast(`Could not enter the giveaway (${r.error || r.status}).`, 'bad');
     }
     SCE.emit('lottery');
   }
@@ -383,6 +459,7 @@
     if (!SCE.settings.dmAlerts || !d || !NOTIF_PEOPLE.test(d.type || '')) return;
     const who = d.name || SCE.inbox.nameOf(d.userId) || 'Someone';
     const kind = /knight/i.test(d.type) ? 'made you a knight'
+      : /friendshipAccepted/i.test(d.type) ? 'accepted your friend request'
       : /friend/i.test(d.type) ? 'wants to be friends'
       : /fan|subscri/i.test(d.type) ? 'joined your fan club'
       : 'followed you';
@@ -602,6 +679,7 @@
         SCE.emit('catalog');
         break;
       case 'notifsRead': // this tab cleared the bell: tell the others
+        if (SCE.settings.syncNotifsAcrossTabs === false) break;
         SCE.storage.set('notifsReadAt', { at: Date.now(), from: tabId, count: 0 });
         break;
       case 'inboxResult':
@@ -635,6 +713,12 @@
         break;
       case 'lotteryChanged':
         L.poll();
+        break;
+      case 'lotteryError': // a giveaway call of ours was refused: into the status log
+        if (data && data.text) lotLog(data.text, true);
+        break;
+      case 'lotteryAuth': // what the background needs to carry on with no tab open
+        if (data && data.meId && data.auth) SCE.storage.set('lotteryAuth', Object.assign({}, data, { at: Date.now(), src: 'tab' }));
         break;
       case 'lotteryResult':
         onLotteryResult(data);
@@ -829,9 +913,17 @@
     SCE.notifTypes = (await SCE.storage.get('notifTypes')) || [];
     SCE.genders = (await SCE.storage.get('genders')) || [];
     if (Object.keys(verdicts).length) pushAdsOnly();
-    // another tab cleared the bell: clear it here too, without a reload
-    SCE.on('notifsRead', v => { if (v && v.from !== tabId) SCE.toPage('notifsCleared', { count: v.count || 0 }); });
+    // another tab read or cleared the bell: this one asks the server what is
+    // still unread and brings its own count down to that, without a reload.
+    // Nothing is taken out of the panel here — read is not deleted.
+    SCE.on('notifsRead', v => {
+      if (!v || v.from === tabId || SCE.settings.syncNotifsAcrossTabs === false) return;
+      SCE.toPage('notifsCleared', { count: v.count || 0 });
+    });
     SCE.on('lotteryStore', s => { L.store = s; SCE.emit('lottery'); });
+    SCE.on('lotteryEvent', onLotteryEvent);
+    // something the background did while no tab was looking (kept for 15 minutes)
+    onLotteryEvent(await SCE.storage.get('lotteryEvent'));
     ready = true;
     for (const msg of backlog.splice(0)) {
       try { handle(msg.type, msg.data); } catch (e) { console.error('[SCE]', e); }

@@ -10,76 +10,115 @@
 
   // styles are scoped under .perf so they can live inside the panel's shadow root
   P.CSS = `
-    .perf{--good:#5fd08a;--warn:#f2b63c;flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;
+    .perf{--good:#97c02e;--warn:#feb601;--hot:#fa5365;flex:1;min-height:0;overflow-x:hidden;overflow-y:auto;overscroll-behavior:contain;
       padding:20px 16px 60px;display:flex;flex-direction:column;gap:18px;font-variant-numeric:tabular-nums}
-    .perf .wrap{max-width:1080px;width:100%;margin:0 auto;display:flex;flex-direction:column;gap:18px}
+    .perf .wrap{max-width:1080px;width:100%;margin:0 auto;display:flex;flex-direction:column;gap:18px;min-width:0}
+    .perf .wrap>*{min-width:0}
     .perf .top{display:flex;gap:18px;align-items:center;flex-wrap:wrap}
     .perf .avatar{width:84px;height:84px;border-radius:50%;object-fit:cover;background:var(--surface);border:2px solid var(--line);flex:none}
-    .perf .avatar.live{border-color:var(--accent);box-shadow:0 0 0 3px rgba(224,38,60,.25)}
-    .perf .who{flex:1;min-width:220px}
-    .perf .who h1{margin:0;font-size:24px;font-weight:700;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
-    .perf .who .meta{color:var(--dim);margin-top:4px;display:flex;gap:12px;flex-wrap:wrap;font-size:13px}
-    .perf .pill.live{background:rgba(224,38,60,.16);color:#ff6b7a}
+    .perf .avatar.live{border-color:#c22934;box-shadow:0 0 0 3px rgba(194,41,52,.3)}
+    .perf .who{flex:1;min-width:0}
+    .perf .who h1{margin:0;font-size:24px;line-height:1.2;font-weight:700;display:flex;gap:10px;align-items:center;flex-wrap:wrap;overflow-wrap:anywhere}
+    .perf .who .meta{color:var(--dim);margin-top:4px;display:flex;gap:4px 12px;flex-wrap:wrap;font-size:13px}
+    .perf .pill.live{background:rgba(194,41,52,.22);color:var(--hot)}
     .perf .share{display:flex;flex-direction:column;align-items:stretch;gap:8px;flex:1 1 100%;width:100%;min-width:0;height:auto;min-height:0;overflow:visible;
-      background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:10px 14px}
+      background:var(--surface);border-radius:12px;padding:10px 14px}
     .perf .top{align-items:flex-start}
     .perf .top .who{flex:1 1 220px}
     .perf .top .share{flex-basis:100%}
-    .perf .share label{color:var(--dim);font-size:12.5px}
-    .perf .share .field{width:76px;border-radius:10px}
+    .perf .share label{color:var(--dim);font-size:12px}
     .perf .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px}
     .perf .stat{padding:14px 16px}
     .perf .stat .l{font-size:12px}
-    .perf .stat .v{font-size:24px;font-weight:700;margin-top:3px}
+    .perf .stat .v{font-size:24px;line-height:1.2;font-weight:700;margin-top:3px;overflow-wrap:anywhere}
     .perf .stat .s{font-size:12px;margin-top:2px}
-    .perf .stat.room .v{color:var(--warn)}.perf .stat.cut .v{color:var(--good)}.perf .stat.me .v{color:var(--accent)}
-    .perf h2{margin:0 0 8px;font-size:12.5px;letter-spacing:.02em;text-transform:uppercase}
-    .perf .card{padding:14px 16px}
+    .perf .stat.room .v{color:var(--warn)}.perf .stat.cut .v{color:var(--good)}.perf .stat.me .v{color:var(--hot)}
+    .perf h2{margin:0 4px 8px;font-size:12px;line-height:16px;font-weight:600}
+    .perf .card{padding:14px 16px;overflow-x:auto}
     .perf .moneybar{display:flex;height:14px;border-radius:7px;overflow:hidden;background:var(--raise);margin:10px 0 8px}
     .perf .moneybar i{display:block;height:100%}
-    .perf .legend{display:flex;gap:18px;flex-wrap:wrap;font-size:12.5px}
+    .perf .legend{display:flex;gap:6px 18px;flex-wrap:wrap;font-size:12px}
     .perf .legend b{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:6px;vertical-align:-1px}
     .perf table{width:100%;border-collapse:collapse}
     .perf th,.perf td{padding:8px 10px;text-align:right;border-top:1px solid var(--line);white-space:nowrap}
     .perf th{color:var(--dim);font-weight:600;font-size:12px;border-top:0}
-    .perf th:first-child,.perf td:first-child{text-align:left;white-space:normal;width:100%}
+    .perf th:first-child,.perf td:first-child{text-align:left;white-space:normal;width:100%;overflow-wrap:anywhere}
     .perf td.cut{color:var(--good);font-weight:600}
     .perf td.cost{color:var(--dim)}
     .perf .tbar{display:inline-block;width:120px;height:6px;border-radius:3px;background:var(--raise);vertical-align:middle;margin-right:8px;overflow:hidden}
-    .perf .tbar i{display:block;height:100%;background:var(--accent)}
-    .perf .two{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:18px}
+    .perf .tbar i{display:block;height:100%;background:#79943d}
+    .perf .two{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(320px,100%),1fr));gap:18px}
+    .perf .two>*{min-width:0}
     .perf .btn.primary{text-decoration:none;display:inline-flex;align-items:center}
     .perf .details{display:flex;flex-direction:column;gap:6px}
     .perf .drow{display:flex;gap:10px;align-items:baseline;justify-content:space-between;font-size:12.5px}
     .perf .drow>span:first-child{flex:0 0 auto}
-    .perf .drow>span:last-child{text-align:right}
+    .perf .drow>span:last-child{text-align:right;min-width:0;overflow-wrap:anywhere}
     .perf .drow.col{flex-direction:column;align-items:stretch;gap:4px}
     .perf .drow.col>span:last-child{text-align:left}
     .perf .tags{display:flex;flex-wrap:wrap;gap:4px}
-    .perf .tags .pill{font-size:11px;font-weight:550}
-    .perf .field.pct{width:64px;text-align:right}
+    .perf .tags .pill{font-size:11px;font-weight:500}
+    .perf .field.pct{width:68px;flex:none;text-align:right;padding:0 10px}
     .perf .field.pct:disabled{opacity:.4}
-    .perf .kindwrap{display:flex;flex-direction:column;gap:6px;align-items:stretch;width:100%}
+    .perf .kindwrap{display:flex;flex-direction:column;gap:6px;align-items:stretch;width:100%;min-width:0}
     .perf .kindrow{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
     .perf .splitlist{display:flex;flex-direction:column;gap:6px}
-    .perf .splitrow{display:flex;gap:6px;align-items:center}
+    .perf .splitrow{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
     .perf .splitrow.off .field{opacity:.45}
     .perf .splitrow .field[type=text]{flex:1;min-width:80px}
-    .perf .sw{position:relative;width:34px;height:20px;flex:none;border-radius:10px;border:0;background:#3a404c;padding:0;cursor:pointer}
-    .perf .sw::after{content:"";position:absolute;top:3px;left:3px;width:14px;height:14px;border-radius:50%;background:#fff;transition:transform .12s}
-    .perf .sw[aria-checked="true"]{background:var(--good)}
-    .perf .sw[aria-checked="true"]::after{transform:translateX(14px)}
+    .perf .sw{position:relative;width:44px;height:24px;flex:none;border-radius:12px;border:0;background:#5b5b5b;padding:0;cursor:pointer}
+    .perf .sw::after{content:"";position:absolute;top:4px;left:4px;width:16px;height:16px;border-radius:50%;background:#f8f8f8;transition:transform .36s ease-in-out}
+    .perf .sw[aria-checked="true"]{background:#79943d}
+    .perf .sw[aria-checked="true"]::after{transform:translateX(20px)}
     .perf td .kindwrap{min-width:230px}
     .perf .stat.studio .v{color:var(--warn)}
     .perf .bad{color:var(--bad)}
-    .perf .seg.kind{display:inline-flex;border:1px solid var(--line);border-radius:8px;overflow:hidden}
-    .perf .seg.kind button{height:28px;padding:0 9px;border:0;background:transparent;color:var(--dim);font-weight:550;font-size:12px}
-    .perf .seg.kind button.on{background:var(--raise);color:inherit}
-    .perf .x{width:26px;height:26px;border-radius:7px;border:0;background:transparent;color:var(--dim);font-size:14px}
+    .perf .seg.kind{display:inline-flex;flex:none;padding:2px;border:0;border-radius:2rem;background:#000;overflow:hidden}
+    .perf .seg.kind button{height:28px;padding:0 10px;border:0;border-radius:2rem;background:transparent;color:var(--dim);font-weight:500;font-size:12px;white-space:nowrap}
+    .perf .seg.kind button.on{background:#5b5b5b;color:#fff}
+    .perf .x{width:28px;height:28px;border-radius:50%;border:0;background:transparent;color:var(--dim);font-size:14px;flex:none}
     .perf .x:hover{background:var(--raise);color:inherit}
     .perf .addrow{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:10px 10px 0}
-    .perf tr.cur td{background:rgba(224,38,60,.06)}
-    @media (max-width:600px){.perf .who h1{font-size:20px}.perf .stat .v{font-size:20px}}
+    .perf .addrow .small{flex:1 1 100%}
+    .perf tr.cur td{background:rgba(121,148,61,.1)}
+    /* the performers list as stacked rows: in the narrow panel always, elsewhere on a phone */
+    .perf table.ptable.side,.perf table.ptable.side tbody{display:block}
+    .perf table.ptable.side thead{display:none}
+    .perf table.ptable.side tr{display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;padding:10px;border-top:1px solid var(--line)}
+    .perf table.ptable.side tr:first-child{border-top:0}
+    .perf table.ptable.side td{display:block;border:0;padding:0;width:auto;text-align:left;white-space:normal;min-width:0}
+    .perf table.ptable.side td:empty{display:none}
+    .perf table.ptable.side td:first-child{flex:1 1 60%;font-weight:600}
+    .perf table.ptable.side td.kind{flex:1 1 100%;order:5}
+    .perf table.ptable.side td.rm{flex:none;order:1}
+    .perf table.ptable.side td[data-l]{order:6;font-size:12px}
+    .perf table.ptable.side td[data-l]::before{content:attr(data-l) " ";color:var(--dim);font-weight:400}
+    .perf table.ptable.side td .kindwrap{min-width:0}
+    @media (max-width:768px){
+      .perf{padding:14px 12px 48px}
+      .perf .who h1{font-size:20px}.perf .stat .v{font-size:20px}
+      .perf .avatar{width:64px;height:64px}
+      .perf .card{padding:10px 12px}
+      .perf th,.perf td{padding:7px 6px;font-size:12px}
+      .perf .tbar{width:36px;margin-right:6px}
+      .perf .stats{grid-template-columns:repeat(auto-fit,minmax(140px,1fr))}
+      .perf .seg.kind button,.perf .x{height:40px}
+      .perf .x{width:40px}
+      .perf .seg.kind button{padding:0 14px;font-size:13px}
+      .perf .sw::before{content:"";position:absolute;inset:-8px -2px}
+      .perf table.ptable,.perf table.ptable tbody{display:block}
+      .perf table.ptable thead{display:none}
+      .perf table.ptable tr{display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;padding:10px 4px;border-top:1px solid var(--line)}
+      .perf table.ptable tr:first-child{border-top:0}
+      .perf table.ptable td{display:block;border:0;padding:0;width:auto;text-align:left;white-space:normal;min-width:0;font-size:13px}
+      .perf table.ptable td:empty{display:none}
+      .perf table.ptable td:first-child{flex:1 1 60%;font-weight:600}
+      .perf table.ptable td.kind{flex:1 1 100%;order:5}
+      .perf table.ptable td.rm{flex:none;order:1}
+      .perf table.ptable td[data-l]{order:6;font-size:12px}
+      .perf table.ptable td[data-l]::before{content:attr(data-l) " ";color:var(--dim);font-weight:400}
+      .perf table.ptable td .kindwrap{min-width:0}
+    }
   `;
 
   // Base look for the view when it sits in the site's own page (light DOM):
@@ -159,6 +198,22 @@
     .sce-income .bar{height:6px;border-radius:3px;background:var(--raise);overflow:hidden;flex:1}
     .sce-income .bar i{display:block;height:100%;background:var(--accent);border-radius:3px}
     .sce-income.sce-rectab .perf{gap:14px}
+    /* the recorder tab's layout helpers (ui.js tabRec) */
+    .sce-income .row.rwrap{flex-wrap:wrap;padding:6px 0}
+    .sce-income .row.rwrap>.acts{flex:1 1 100%}
+    .sce-income .row>.grow{flex:1 1 auto}
+    .sce-income .row.rwrap>.grow{flex:1 1 0}
+    .sce-income .row>.pill{flex:0 1 auto;min-width:0}
+    .sce-income .row>.lbl{flex:1 0 auto}
+    .sce-income .row.rwrap>.acts.fit{flex:0 1 auto}
+    .sce-income .row>.btn:not(.grow),.sce-income .row>.x{flex:none}
+    .sce-income .stack{display:flex;flex-direction:column;min-width:0}
+    .sce-income .stack>*{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .sce-income .acts{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+    .sce-income .tick{display:inline-flex;align-items:center;justify-content:center;width:32px;height:32px;flex:none;cursor:pointer}
+    .sce-income .btn.small{height:28px;padding:0 10px;font-size:12px}
+    .sce-income .btn.link{background:transparent;border-color:transparent;height:auto;min-height:32px;padding:4px 8px;text-align:left}
+    .sce-income .card.list{padding:4px 10px}
     /* REC badge on the site's own model cards */
     .sce-rec-badge{position:absolute;left:8px;top:8px;z-index:3;padding:2px 7px;border-radius:6px;font:700 11px/1.3 system-ui,sans-serif;letter-spacing:.04em;pointer-events:none;
       background:#3a3f4a;color:#d9dce3;border:1px solid #5b6270}
@@ -325,18 +380,18 @@
     };
     return h('div', null, h('h2', { text: `Performers you track · ${list.length}` }), h('div', { class: 'card', style: 'padding:6px 4px 10px' },
       h('div', { class: 'small muted', style: 'padding:4px 10px 8px', text: 'The site has already taken its part of every token. An independent model keeps the whole payout; a studio model only the percent her studio leaves her. Unlisted models count as independent.' }),
-      h('table', null,
+      h('table', { class: 'ptable' + (side ? ' side' : '') },
         h('thead', null, h('tr', null, h('th', { text: 'Model' }), h('th', { text: 'Works' }), side ? null : h('th', { text: 'Tipped while you watched' }), h('th', { text: 'Payout' }), h('th', { text: 'She keeps' }), side ? null : h('th', { text: 'From you' }), h('th'))),
         h('tbody', null, list.map(r => h('tr', { class: r.id === currentId ? 'cur' : '' },
           h('td', { title: r.name }, r.name || `Model ${r.id}`, r.id === currentId && !side ? h('span', { class: 'pill', style: 'margin-left:8px', text: 'this room' }) : null,
             !r.sh.tracked ? h('span', { class: 'pill', style: 'margin-left:8px', text: 'not listed' }) : null),
-          h('td', null, kindControl(r.id, r.name, r.sh, side)),
-          side ? null : h('td', { text: fmt.tk(r.room) }),
-          h('td', { title: fmt.tk(r.room), text: fmt.dollars(r.room) }),
-          h('td', { class: 'cut', title: r.sh.split ? r.sh.parts.map(p => `${p.name} ${p.pct}%`).join(' · ') : '',
+          h('td', { class: 'kind' }, kindControl(r.id, r.name, r.sh, side)),
+          side ? null : h('td', { 'data-l': 'Tipped', text: fmt.tk(r.room) }),
+          h('td', { 'data-l': 'Payout', title: fmt.tk(r.room), text: fmt.dollars(r.room) }),
+          h('td', { class: 'cut', 'data-l': 'She keeps', title: r.sh.split ? r.sh.parts.map(p => `${p.name} ${p.pct}%`).join(' · ') : '',
             text: r.sh.split ? r.sh.parts.map(p => `${(p.name || '?').split(/[\s_-]/)[0]} ${fmt.part(r.room, p.pct)}`).join(' · ') : fmt.kept(r.room, r.id) + (r.sh.studio ? ` (${r.sh.pct}%)` : '') }),
-          side ? null : h('td', { class: 'cost', text: r.mine ? `${fmt.tk(r.mine)} → ${fmt.kept(r.mine, r.id)} to her` : '—' }),
-          h('td', null, r.sh.tracked && r.id !== currentId ? h('button', { type: 'button', class: 'x', text: '✕', title: 'Remove from the list', 'aria-label': `Remove ${r.name || r.id}`,
+          side ? null : h('td', { class: 'cost', 'data-l': 'From you', text: r.mine ? `${fmt.tk(r.mine)} → ${fmt.kept(r.mine, r.id)} to her` : '—' }),
+          h('td', { class: 'rm' }, r.sh.tracked && r.id !== currentId ? h('button', { type: 'button', class: 'x', text: '✕', title: 'Remove from the list', 'aria-label': `Remove ${r.name || r.id}`,
             onclick: () => SCE.forgetShare(r.id) }) : null))))),
       h('div', { class: 'addrow' }, nameField, addSeg, addPct, addBtn, msg)),
       side ? null : peopleCard(list));
@@ -412,7 +467,18 @@
     if (!info.loaded) wrap.append(h('div', { class: 'small muted', text: 'Loading her details from the site…' }));
     if (info.error) wrap.append(h('div', { class: 'card muted', text: info.error }));
 
-    wrap.append(h('div', null, h('h2', { text: `Income while you watched · ${m.count} tips since ${new Date(SCE.counter.since).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}` }),
+    // two-step reset of her numbers (store keeps the seen tip ids, so a reload can't recount)
+    let armed = 0;
+    const resetBtn = h('button', { class: 'btn quiet small', type: 'button', text: 'Reset', title: `Start ${first}'s numbers again from zero`, onclick: () => {
+      if (!armed) { resetBtn.textContent = 'Sure? Reset'; armed = setTimeout(() => { armed = 0; resetBtn.textContent = 'Reset'; }, 3000); return; }
+      clearTimeout(armed); armed = 0;
+      SCE.count.resetModel(modelId);
+      if (SCE.toast) SCE.toast(`${first}'s numbers reset`);
+    } });
+    const since = Math.max(SCE.counter.since || 0, m.since || 0);
+    wrap.append(h('div', null, h('div', { style: 'display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap' },
+      h('h2', { text: `Income while you watched · ${m.count} tips since ${new Date(since).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}` }),
+      m.room || m.count || m.mine || m.showSec || m.awaySec || m.awayEst ? resetBtn : null),
       h('div', { class: 'stats' },
         stat('Room was tipped', tk(m.room), `${money(m.room)} paid out by the site`, 'room'),
         sh.split

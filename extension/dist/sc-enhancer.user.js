@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         SC Enhancer
 // @namespace    sc-enhancer
-// @version      0.2.0
+// @version      0.3.0
 // @description  A better Stripchat: token counter, giveaway auto-claim, DM media gallery, bot remover, auto-reload.
 // @match        *://*.stripchat.com/*
 // @run-at       document-start
@@ -57,7 +57,7 @@
   };
   // other tabs' writes (when the script manager offers value change events)
   if (typeof GM_addValueChangeListener === 'function') {
-    for (const k of ['settings', 'counter', 'lottery', 'streamon']) {
+    for (const k of ['settings', 'counter', 'lottery', 'lotteryEvent', 'notifsReadAt', 'streamon']) {
       try { GM_addValueChangeListener('sce:' + k, (name, oldV, newV, remote) => { if (!remote) return; const ch = {}; ch[k] = { oldValue: parse(oldV), newValue: parse(newV) }; for (const fn of changeListeners) { try { fn(ch, 'local'); } catch (e) {} } }); } catch (e) {}
     }
   }
@@ -143,8 +143,10 @@
     if (!trackedTimer) trackedTimer = setTimeout(() => { trackedTimer = 0; post('tracked', { n: tracked }); tracked = 0; }, 2000);
   }
 
-  // ---------- session (memory only — never persisted, never sent to the extension) ----------
-  const session = { meId: null, csrf: null, frontVersion: null, auth: null }; // auth = the site's own "authorization" header value
+  // ---------- session ----------
+  // auth = the site's own "authorization" header value. Kept in memory; the one
+  // exception is shareAuth(), which hands the giveaway service its copy.
+  const session = { meId: null, csrf: null, frontVersion: null, auth: null };
 
   // ---------- url matching ----------
   const API_RE = /\/api\/front\//;
@@ -164,6 +166,7 @@
     counters: /\/api\/front\/v\d+\/users\/(\d+)\/notifications\/counters(\?|$)/,
     notifs: /\/api\/front\/v\d+\/users\/(\d+)\/notifications(\?|$)/,
     notifAny: /\/api\/front\/(?:v\d+\/)?users\/\d+\/notifications\b/,
+    notifReadAll: /\/api\/front\/(?:v\d+\/)?users\/\d+\/notifications\/all(\?|$)/,
     promo: /\/api\/front\/(?:v\d+\/)?purchase\/(?:digest\/config|promo-config)/,
     hlsMaster: /edge-hls\.doppiocdn\.[a-z]+\/hls\/[^/]+\/master\/[^?]+\.m3u8/,
     // Every way the site hands out a list of models: the grid, its pager, the
@@ -199,7 +202,10 @@
       if (method !== 'GET' && R.convRead.test(String(url))) markedReadAt = Date.now();
       // reading or clearing the bell in this tab: the other tabs never hear
       // about it, so tell them ourselves
-      if (method !== 'GET' && R.notifAny.test(String(url))) post('notifsRead', { at: Date.now() });
+      if (method !== 'GET' && R.notifAny.test(String(url))) {
+        if (method === 'PUT' && R.notifReadAll.test(String(url))) bellReadAll();
+        post('notifsRead', { at: Date.now() });
+      }
       if (typeof body === 'string' && body.charCodeAt(0) === 123 && body.includes('csrfToken')) {
         const b = JSON.parse(body);
         if (b.csrfToken) {
@@ -305,6 +311,7 @@
   function filterConversations(data) {
     if (!data || !Array.isArray(data.conversations)) return data;
     const mass = data.conversations.filter(cfg.hideMassOnlyTalk ? isAdsOnly : isMass);
+    // unreadPrivateMessagesCount is a count of messages, not of conversations
     unreadMass = mass.reduce((n, c) => n + (Number(c.unread) || 0), 0);
     post('inbox', {
       total: data.conversations.length,
@@ -336,54 +343,143 @@
       data.unreadPrivateMessagesCount = Math.max(0, data.unreadPrivateMessagesCount - unreadMass);
       if (!data.unreadPrivateMessagesCount) data.hasUnreadConversation = false;
     }
-    if (typeof data.unreadCount === 'number') {
-      // notifications we hide must not keep the bell lit, and a tab that just
-      // read them tells the others, which the site itself never does
-      const left = Math.max(0, data.unreadCount - hiddenNotifs - notifsReadElsewhere);
-      // The badge is polled on its own; which notifications are hidden is only
-      // known from the list, which the site fetches only when the bell opens.
-      // So when the badge still claims unread we have not seen the list for,
-      // the list is fetched here, quietly, to learn whether those are the empty
-      // or hidden kind — and the next poll then shows the honest count.
-      if (left > 0 && Date.now() - notifsKnownAt > 15000) reconcileNotifs();
-      data.unreadCount = left;
-    }
+    // notifications we hide must not keep the bell lit
+    if (typeof data.unreadCount === 'number') data.unreadCount = Math.max(0, data.unreadCount - hiddenIds.size);
     if (cfg.onlyPeopleNotifications && typeof data.unreadNewsCount === 'number') data.unreadNewsCount = 0;
+    if (typeof data.unreadCount === 'number') {
+      bell.unread = data.unreadCount;
+      bell.news = Number(data.unreadNewsCount) || 0;
+      bell.known = true;
+      bell.seq++;
+      // Which of the unread ones are a hidden kind is only known from the
+      // list, and the site asks for that only when the bell is opened.
+      if (bell.unread > 0) syncBellSoon();
+    }
     return data;
   }
-  // another tab marked the bell read; until the server agrees, keep it clear here
-  let notifsReadElsewhere = 0;
-  let lastNotifIds = [];
-  let notifsKnownAt = 0;          // when we last saw the real list
-  let notifReconciling = false;
-  // Fetch the notification list ourselves so the badge can be corrected without
-  // the bell ever being opened. Debounced by notifsKnownAt at the call site.
-  async function reconcileNotifs() {
-    if (notifReconciling || session.meId == null) return;
-    notifReconciling = true;
+
+  // ---------- the bell's count ----------
+  // The "(n)" in the tab title and the number on the bell are one value in the
+  // site's store: unreadCount + unreadNewsCount. The site asks the server for
+  // it once, when the page loads, and from then on only keeps its own tally:
+  //   newNotification#me              +1
+  //   notificationDeleted#me          -1, but only when the push says isRead:false
+  //   PUT …/notifications/all         =0 (sent when the bell is opened with
+  //                                       unread ones and at least one card)
+  // So a tab that did not read the invite itself never counts it down: another
+  // tab opens the bell, the invite is answered, the push arrives isRead:true,
+  // and the "(1)" stays until a reload. The same happens when the count is for
+  // something the list does not show, because the read-all is never sent.
+  // The tally is mirrored here, compared with the server whenever it may have
+  // drifted, and brought down through the site's own channel.
+  const bell = { unread: 0, news: 0, known: false, seq: 0 };
+  // Unread notifications of a kind we keep from the site: the server counts
+  // them, the site neither lists nor counts them.
+  const hiddenIds = new Set();
+  // The site's own readout of its count, on the pages that put it in the title.
+  function titleCount() {
+    const m = /^\((\d+)\)\s/.exec(String(document.title || ''));
+    return m ? Number(m[1]) : 0;
+  }
+  // The bell was opened: the site marks everything read and zeroes its count.
+  function bellReadAll() {
+    bell.unread = 0;
+    bell.news = 0;
+    bell.seq++;
+    hiddenIds.clear();
+  }
+  // What the site does with a push on its two notification channels, followed
+  // here so the tally stays the same as its own. False: it must not see it.
+  function bellPush(push) {
+    const ch = push && push.channel;
+    const data = push && push.pub && push.pub.data;
+    if (typeof ch !== 'string' || !data || typeof data !== 'object') return true;
+    if (ch.startsWith('newNotification#')) {
+      const n = data.notification && typeof data.notification === 'object' ? data.notification : data;
+      const type = String(n.type || '');
+      if (type && !notifTypeShown(type)) {
+        if (n.id != null) hiddenIds.add(n.id);
+        return false;
+      }
+      // the site skips the count for "she is online" when you are in her room
+      const name = data.user && data.user.username;
+      let room = '';
+      try { room = decodeURIComponent(location.pathname.split('/')[1] || ''); } catch (e) {}
+      if (!(type === 'modelOnline' && name && String(name) === room)) bell.unread++;
+      bell.seq++;
+      return true;
+    }
+    if (ch.startsWith('notificationDeleted#')) {
+      if (hiddenIds.delete(data.notificationId)) return false;
+      bell.seq++;
+      if (!data.isRead) bell.unread = Math.max(0, bell.unread - 1);
+      // read somewhere else: the site leaves its count where it is
+      else if (bell.unread > 0 || titleCount()) syncBellSoon();
+      return true;
+    }
+    return true;
+  }
+  // Take `extra` off the site's count. `notificationDeleted` with isRead:false
+  // is its only way down by one; id 0 matches no card, so nothing is removed
+  // from the panel. One open socket only, or a stale one would count twice.
+  function lowerBell(extra) {
+    if (extra <= 0 || session.meId == null) return false;
+    let deliver = null;
+    for (const d of sockets) {
+      if (!d.ws || d.ws.readyState !== 1) { if (d.ws && d.ws.readyState === 3) sockets.delete(d); continue; }
+      if (d.main || !deliver || !deliver.main) deliver = d; // the site's socket, not the room extensions' one
+    }
+    if (!deliver) return false;
+    const frame = JSON.stringify({ push: { channel: `notificationDeleted#${session.meId}`,
+      pub: { data: { additionalData: {}, isRead: false, notificationId: 0 } } } });
+    for (let i = 0; i < extra; i++) deliver(frame);
+    return true;
+  }
+  let bellSyncing = false, bellSyncAgain = false, bellSyncTimer = 0, bellSyncAt = 0;
+  function syncBellSoon(delay) {
+    if (bellSyncTimer) return;
+    bellSyncTimer = setTimeout(() => { bellSyncTimer = 0; syncBell(); }, delay == null ? 400 : delay);
+  }
+  // Ask the server what is really unread and bring the site's count down to
+  // it. Never up: a notification the site has not heard of has no card to show.
+  async function syncBell() {
+    if (session.meId == null) return;
+    if (bellSyncing) { bellSyncAgain = true; return; }
+    bellSyncing = true;
+    bellSyncAt = Date.now();
+    const seq = bell.seq;
     try {
-      const r = await apiCall('GET', `/api/front/v2/users/${session.meId}/notifications?limit=40`);
-      if (r.ok && r.data && Array.isArray(r.data.notifications)) {
-        const unread = r.data.notifications.filter(n => n && !n.isRead);
-        hiddenNotifs = unread.filter(n => !notifKept(n)).length;
-        notifsKnownAt = Date.now();
+      const base = `/api/front/v2/users/${session.meId}/notifications`;
+      const [c, l] = await Promise.all([apiCall('GET', `${base}/counters`), apiCall('GET', base)]);
+      if (seq !== bell.seq) bellSyncAgain = true; // the count moved while we asked: this answer is stale
+      else if (c.ok && l.ok && c.data && typeof c.data.unreadCount === 'number' && l.data && Array.isArray(l.data.notifications)) {
+        const hidden = l.data.notifications.filter(n => n && !n.isRead && !notifKept(n));
+        hiddenIds.clear();
+        for (const n of hidden) if (n.id != null) hiddenIds.add(n.id);
+        const target = Math.max(0, c.data.unreadCount - hidden.length);
+        // where the title shows the count, that is the site's own figure
+        const shown = titleCount();
+        if (shown) bell.unread = Math.max(0, shown - bell.news);
+        const extra = bell.unread - target;
+        if (extra > 0 && lowerBell(extra)) bell.unread = target;
       }
     } catch (e) {}
-    notifReconciling = false;
+    bellSyncing = false;
+    if (bellSyncAgain) { bellSyncAgain = false; syncBellSoon(); }
   }
-  // The site only learns about a notification disappearing through its own
-  // socket, which is why a second tab keeps the badge lit until it is
-  // reloaded. It subscribes to `notificationDeleted#<me>`, so the same message
-  // is handed to it here, carrying the ids this tab knows are gone.
-  function notifsClearedElsewhere(count) {
-    notifsReadElsewhere = Math.max(notifsReadElsewhere, Number(count) || lastNotifIds.length || 1);
-    if (session.meId == null || !lastNotifIds.length) return;
-    for (const id of lastNotifIds) {
-      const frame = JSON.stringify({ push: { channel: `notificationDeleted#${session.meId}`,
-        pub: { data: { additionalData: {}, id, notificationId: id, recordId: id } } } });
-      for (const deliver of sockets) deliver(frame);
-    }
-    lastNotifIds = [];
+  // Coming back to a tab that still shows a count: it may have been read on
+  // another device, which no tab of this browser can tell us.
+  try {
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden || Date.now() - bellSyncAt < 20000) return;
+      if (bell.unread > 0 || titleCount()) syncBellSoon();
+    });
+  } catch (e) {}
+  // Another tab read or cleared the bell. The request that did it may still be
+  // on its way, so the server is asked a moment later, and once more after.
+  function notifsClearedElsewhere() {
+    syncBellSoon(1500);
+    setTimeout(() => { if (bell.unread > 0 || titleCount()) syncBellSoon(0); }, 7000);
   }
 
   // The site's own purchase promos (banners, modals, "limited offer" strips).
@@ -531,19 +627,27 @@
     if (!n || typeof n !== 'object') return true;
     if (n.isDeleted) return true;
     if (!n.type) return true;
+    // What a person did is never "empty": a friend invite arrives with
+    // `payload: []` and its sender in the `friendships` / `users` lists beside it.
+    if (NOTIF_ALWAYS.has(String(n.type)) || PEOPLE_NOTIF.test(String(n.type))) return false;
     const hasBody = (Array.isArray(n.payload) ? n.payload.length : n.payload && typeof n.payload === 'object' && Object.keys(n.payload).length) ||
       n.recordId != null || (n.offlineTip && Object.keys(n.offlineTip).length);
     return !hasBody;
   }
-  function notifKept(n) {
-    if (notifEmpty(n)) return false;
-    const type = String((n && n.type) || '');
-    const blocked = cfg.blockedNotifTypes || [];
-    if (blocked.includes(type)) return false;
+  // A request that waits for your answer. No switch hides these: the type list
+  // in the settings reads like "which ones do I want", and switching "Friendship
+  // invited" on there used to take the invite out of the bell.
+  const NOTIF_ALWAYS = new Set(['friendshipInvited', 'modelToStudioConnectionRequest']);
+  function notifTypeShown(type) {
+    if (NOTIF_ALWAYS.has(type)) return true;
+    if ((cfg.blockedNotifTypes || []).includes(type)) return false;
     if (!cfg.onlyPeopleNotifications) return true;
     return PEOPLE_NOTIF.test(type);
   }
-  let hiddenNotifs = 0; // how many the last list dropped, to keep the badge honest
+  function notifKept(n) {
+    if (notifEmpty(n)) return false;
+    return notifTypeShown(String((n && n.type) || ''));
+  }
   function filterNotifications(data) {
     if (!data || !Array.isArray(data.notifications)) return data;
     const fresh = [];
@@ -554,15 +658,17 @@
     if (fresh.length) post('notifTypes', fresh);
     harvestNames(data.users, 1);
     noteFriends(data);
-    lastNotifIds = data.notifications.filter(n => n && !n.isRead).map(n => n.id).filter(x => x != null).slice(0, 40);
     // empty/invalid ones are always dropped, even with no filter on, since they
     // show as a blank card and light the bell for nothing
-    const anyFilter = cfg.onlyPeopleNotifications || (cfg.blockedNotifTypes || []).length;
     const keep = data.notifications.filter(notifKept);
-    hiddenNotifs = data.notifications.filter(n => !notifKept(n) && !n.isRead).length;
-    notifsKnownAt = Date.now();
-    if (!anyFilter && hiddenNotifs === 0) return data; // nothing to change
-    data.notifications = keep;
+    // The site marks all read only when its count is up *and* a card is drawn.
+    // A count for more than the list is about to show would stay for good.
+    if (bell.unread > keep.filter(n => !n.isRead).length) syncBellSoon();
+    // Only `notifications` (and `news`) are cut. `friendships`, `users` and
+    // `fanClubSubscriptions` are what the cards are drawn from — an invite's
+    // card is its friendship (by recordId) and that record's inviter — so
+    // they go through whole.
+    if (keep.length !== data.notifications.length) data.notifications = keep;
     if (Array.isArray(data.news) && cfg.onlyPeopleNotifications) data.news = []; // site announcements
     return data;
   }
@@ -902,7 +1008,9 @@
         return;
       }
       if ((m = url.match(R.lotteryEntry))) {
-        const u = data && data.user;
+        // an error body ({ title, description }) is not an answer about the entry
+        if (!data || typeof data !== 'object' || !('user' in data)) return;
+        const u = data.user;
         post('lotteryEntry', { lotteryId: m[1], entered: req.method === 'POST' || !!u,
           isWinner: !!(u && u.isWinner), claimed: !!(u && u.isClaimedPrize) });
         return;
@@ -1326,9 +1434,14 @@
               body: String(msg.body || '').slice(0, 140), type: String(msg.type || 'text') });
           }
         } else if (ch.startsWith('newNotification#')) {
+          // { notification, user, friendship, … }: the sender is `user`, beside
+          // the notification — `notification.userId` is you, the one notified.
           const n = (data.notification && data.notification.type) ? data.notification : data;
-          const u = n.userData || n.user || {};
-          post('notif', { type: String(n.type || ''), name: String(u.username || ''), userId: String(u.id || n.userId || '') });
+          const u = data.user || n.userData || n.user || {};
+          if (u.id != null) harvestNames([u], 1);
+          if (notifTypeShown(String(n.type || ''))) {
+            post('notif', { type: String(n.type || ''), name: String(u.username || ''), userId: String(u.id || '') });
+          }
         } else if (ch.startsWith('lotteryChanged')) {
           post('lotteryChanged', null);
         } else if (/^(privateStarted|privateEnded|spyChanged|groupShow|showStarted|showEnded|privateShow)/.test(ch)) {
@@ -1385,7 +1498,8 @@
       }
       const spamOn = cfg.spamFilter !== false && typeof out === 'string' && out.indexOf('newChatMessage@') !== -1;
       const readEcho = typeof out === 'string' && out.indexOf('privateMessagesRead@') !== -1 && Date.now() - markedReadAt <= 20000;
-      if (spamOn || readEcho) {
+      const bellOn = typeof out === 'string' && (out.indexOf('newNotification#') !== -1 || out.indexOf('notificationDeleted#') !== -1);
+      if (spamOn || readEcho || bellOn) {
         const keep = [];
         let dropped = 0, echoes = 0;
         for (const line of out.split('\n')) {
@@ -1397,6 +1511,7 @@
             const msg = data.message && data.message.type ? data.message : data;
             if (spamOn && isSpam(msg)) { dropped++; continue; }
           } else if (isOwnReadEcho(push)) { echoes++; continue; }
+          else if (bellOn && push && !bellPush(push)) { echoes++; continue; } // a kind you switched off
           keep.push(line);
         }
         if (dropped) noteSpam(dropped);
@@ -1440,12 +1555,15 @@
     const addWrapped = ws.addEventListener;
     ws.addEventListener = (type, fn, opts) => { if (type === 'message' && typeof fn === 'function') listeners.add(fn); return addWrapped(type, fn, opts); };
     // hand a locally made frame to the site's handlers (used to make it re-read room apps)
-    sockets.add(text => {
+    const deliver = text => {
       const ev = new MessageEvent('message', { data: text });
       filtered.set(ev, text);
       if (user) { try { user.call(ws, ev); } catch (e) {} }
       for (const fn of listeners) { try { fn.call(ws, ev); } catch (e) {} }
-    });
+    };
+    deliver.ws = ws;
+    deliver.main = !/extensions/i.test(String(ws.url || ''));
+    sockets.add(deliver);
     let user = null, current = null;
     Object.defineProperty(ws, 'onmessage', {
       configurable: true,
@@ -1494,11 +1612,18 @@
     return null;
   }
 
-  async function apiCall(method, path, extra) {
+  // The newer session scheme: the csrf value sits in a readable cookie and the
+  // site repeats it in a header on the calls it has moved over.
+  function sessionCsrf() {
+    try { const m = document.cookie.match(/(?:^|;\s*)__Secure-csrf_token=([^;]+)/); return m ? m[1] : ''; } catch (e) { return ''; }
+  }
+
+  async function apiOnce(method, path, extra, xs) {
     const headers = { Accept: '*/*' };
     const fv = frontVersion();
     if (fv) headers['front-version'] = fv;
     if (session.auth) headers.authorization = session.auth;
+    if (xs) { headers['X-Session-CSRF'] = xs; headers['X-Session-Verify'] = '1'; }
     const opts = { method, credentials: 'include', headers };
     if (method !== 'GET') {
       if (!session.csrf) return { ok: false, status: 0, error: 'no csrf token yet (reload the page)' };
@@ -1509,23 +1634,53 @@
       const res = await origFetch.call(window, path, opts);
       let data = null;
       try { data = await res.json(); } catch (e) {}
-      const error = !res.ok && data && typeof data === 'object' ? String(data.error || data.message || (data.errors && JSON.stringify(data.errors)) || '').slice(0, 120) : '';
-      return { ok: res.ok, status: res.status, data, error: error || (res.ok ? '' : `HTTP ${res.status}`) };
+      // the site's errors read { title, description }
+      let error = !res.ok && data && typeof data === 'object' ? String(data.description || data.error || data.message || (data.errors && JSON.stringify(data.errors)) || '').slice(0, 120) : '';
+      if (!res.ok) error = error ? `${error}, HTTP ${res.status}` : `HTTP ${res.status}`;
+      return { ok: res.ok, status: res.status, data, error };
     } catch (e) {
       return { ok: false, status: 0, error: 'network' };
     }
   }
 
+  // Refused (401 / 403) the plain way: once more with the newer session headers.
+  async function apiCall(method, path, extra) {
+    const r = await apiOnce(method, path, extra, '');
+    if (r.status !== 401 && r.status !== 403) return r;
+    const xs = sessionCsrf();
+    if (!xs) return r;
+    const r2 = await apiOnce(method, path, extra, xs);
+    return r2.status === 401 || r2.status === 403 || r2.status === 0 ? r : r2;
+  }
+
+  // What the extension's background needs to keep entering giveaways with no
+  // Stripchat tab open. Sent when it changes; content.js stores it.
+  let authSent = '';
+  function shareAuth() {
+    if (session.meId == null || !session.auth || !session.csrf) return;
+    const a = { meId: String(session.meId), auth: session.auth, csrf: session.csrf, fv: frontVersion() || '', xcsrf: sessionCsrf() };
+    const key = JSON.stringify(a);
+    if (key === authSent) return;
+    authSent = key;
+    post('lotteryAuth', a);
+  }
+
   async function lotteryPoll() {
+    shareAuth();
     const r = await apiCall('GET', '/api/front/v2/lottery');
-    if (!r.ok || !r.data || r.data.id == null) return;
+    if (!r.ok || !r.data || r.data.id == null) {
+      if (r.status !== 404 && !r.ok) post('lotteryError', { text: `could not read the giveaway (${r.error})` });
+      return;
+    }
     post('lottery', r.data);
     if (session.meId != null) {
       const e = await apiCall('GET', `/api/front/v2/lottery/${r.data.id}/users/${session.meId}`);
       const u = e.ok && e.data && e.data.user;
-      // 200 with a user: entered; any other definite answer (404, 403, 401 …): not entered yet.
-      // Auto-enter waits for exactly this "not entered"; a network failure says nothing.
-      if (e.status > 0) post('lotteryEntry', { lotteryId: String(r.data.id), entered: !!u, isWinner: !!(u && u.isWinner), claimed: !!(u && u.isClaimedPrize) });
+      // Only a 200 says whether you are in: { user: {…} } entered, { user: null } not.
+      // A refusal (401 "access denied") or a network failure says nothing, and
+      // must not be taken for "not entered": the entry call would fail the same way.
+      if (e.ok) post('lotteryEntry', { lotteryId: String(r.data.id), entered: !!u, isWinner: !!(u && u.isWinner), claimed: !!(u && u.isClaimedPrize) });
+      else post('lotteryError', { lotteryId: String(r.data.id), text: `#${r.data.id}: could not read your entry (${e.error})` });
     }
   }
 
@@ -1647,8 +1802,10 @@
     if (type === 'mute' || type === 'unmute') return void moderate(type, String(data.modelId), String(data.userId));
     if (type === 'refreshApps') return void refreshApps(data && data.modelId);
     if (type === 'setLocale') return void setLocale(data && data.locale);
-    if (type === 'settings') cfg = data || {};
-    else if (type === 'lotteryPoll') lotteryPoll();
+    if (type === 'settings') {
+      cfg = data || {};
+      if (bell.unread > 0) syncBellSoon(); // a kind just switched off may be what the bell is counting
+    } else if (type === 'lotteryPoll') lotteryPoll();
     else if (type === 'lotteryEnter') lotteryEnter(String(data.lotteryId));
     else if (type === 'lotteryClaim') lotteryClaim(String(data.lotteryId));
     else if (type === 'inboxScan') inboxScan(data && data.max);
@@ -1960,6 +2117,7 @@
           // chat history replays older tips: only count what happened since the counter started
           const at = Date.parse(t.at);
           if (at && at < c.since) continue;
+          if (at && m.since && at < m.since) continue; // before this model was reset
           if (m.seen.includes(t.id)) continue;
           m = modelRec(c, t.modelId);
           m.seen.push(t.id);
@@ -2027,6 +2185,22 @@
         m.privates = (m.privates || []).concat({ type: a.type, start: a.start, end: Date.now(), rate: a.rate, est, spyEst: Math.round(a.spyEst || 0) }).slice(-20);
         pushLog(c, { kind: 'awayEnd', amount: est + Math.round(a.spyEst || 0), modelId: String(modelId), showType: a.type, sec });
         m.away = null;
+      });
+    },
+    // Start one model's numbers again from zero: her room tips, tippers, the
+    // shows with me and her estimated earnings from shows with others. Tip ids
+    // already seen are kept so the chat history replayed on reload can't count
+    // them again; a show running right now keeps going from this moment.
+    resetModel(id) {
+      id = String(id);
+      mutate(c => {
+        const old = c.models[id];
+        if (!old) return;
+        const m = { name: old.name || '', room: 0, count: 0, mine: 0, tippers: {}, seen: old.seen || [], since: Date.now() };
+        if (old.away) m.away = Object.assign({}, old.away, { start: Date.now(), spyEst: 0 });
+        c.models[id] = m;
+        if (c.show && String(c.show.modelId) === id) { c.show.start = Date.now(); c.show.tokens = 0; }
+        c.log = c.log.filter(e => String(e.modelId) !== id);
       });
     },
     clear() {
@@ -2115,6 +2289,7 @@
         SCE.emit('settings', SCE.settings);
       }
       if (changes.lottery && changes.lottery.newValue) SCE.emit('lotteryStore', changes.lottery.newValue);
+      if (changes.lotteryEvent && changes.lotteryEvent.newValue) SCE.emit('lotteryEvent', changes.lotteryEvent.newValue);
       if (changes.notifsReadAt && changes.notifsReadAt.newValue) SCE.emit('notifsRead', changes.notifsReadAt.newValue);
       if (changes.bgLottery && changes.bgLottery.newValue) { SCE.bgLottery = changes.bgLottery.newValue; SCE.emit('lottery'); }
     });
@@ -2146,6 +2321,7 @@
     done: false,          // reached the first message
     pages: 0,
     note: '',
+    failed: false,        // the last page did not load (the note says why)
   };
   let stopRequested = false;
   const changed = () => SCE.emit('media', state);
@@ -2177,30 +2353,44 @@
     const p = urlPath(it.stream || it.full || it.thumb || it.trailer || '');
     return p ? it.type + '|' + p : it.type + '|' + (it.duration || '') + '|' + (it.title || '');
   }
+  // width / height as the site states it ("0.5625" on photos, a number on videos)
+  const ratio = v => { const n = Number(v); return n > 0.05 && n < 20 ? Math.round(n * 10000) / 10000 : null; };
+  const colour = v => (typeof v === 'string' && /^#[0-9a-f]{3,8}$/i.test(v) ? v : '');
   function normVideo(v) {
     const thumb = v.coverUrl || (Array.isArray(v.coverUrls) && v.coverUrls[0]) ||
-      v.microCoverUrl || v.fullCoverUrl || '';
+      v.fullCoverUrl || v.microCoverUrl || '';
     const trailer = v.trailerUrl || '';
     const stream = v.videoUrl || v.hlsUrl || v.mp4Url || v.url || '';
     return {
-      type: 'video', thumb, trailer, stream, full: stream || trailer || thumb,
+      type: 'video', thumb, micro: v.microCoverUrl || '', trailer, stream, full: stream || trailer || thumb,
       isHls: /\.m3u8(\?|$)/i.test(stream), duration: v.duration || null,
       title: v.title || '', bought: !!(v.isBought || v.isPurchased),
+      ar: ratio(v.aspectRatio), color: colour(v.primaryColor), hasFull: !!stream,
     };
   }
   function normPhoto(p) {
     const thumb = p.urlPreview || p.urlThumb || p.urlThumbMicro || '';
     return {
-      type: 'photo', thumb, trailer: '', stream: '', full: p.url || p.urlPreview || thumb,
+      type: 'photo', thumb, micro: p.urlThumb || p.urlThumbMicro || '', trailer: '', stream: '', full: p.url || p.urlPreview || thumb,
       isHls: false, duration: null, title: '', bought: !!p.isBought,
+      ar: ratio(p.aspectRatio), color: colour(p.primaryColor), hasFull: !!p.url,
     };
   }
-  function extractItems(m) {
+  const isPaid = it => (!!it.access && it.access !== 'free') || it.cost > 0;
+  // Locked: the site has not handed out the file. A video without its stream
+  // (a trailer at most), or a paid photo that came without its full picture.
+  function isLocked(it) {
+    if (it.type === 'video') return !it.stream;
+    if (!(it.full || it.thumb)) return true;
+    return it.hasFull === false && isPaid(it) && !it.bought;
+  }
+  function extractItems(m, peerId) {
     const media = m.media;
     if (!media || !media.type) return [];
     const base = {
       msgId: m.id, createdAt: m.createdAt, access: media.accessMode, cost: media.cost,
       fromMe: !!m.senderId && String(m.senderId) === String(state.userId),
+      mass: m.kind === 'massMessage', peerId: String(peerId || state.peerId || ''),
     };
     const msgBought = !!media.boughtAt;
     const parts = [];
@@ -2232,42 +2422,124 @@
     }
     return parts;
   }
+  // The same message read again carries fresh links (and maybe a purchase):
+  // take those, keep what was learned about the item since.
+  function renew(old, fresh) {
+    const ar = old.ar;
+    Object.assign(old, fresh);
+    if (!old.ar && ar) old.ar = ar;
+    return old;
+  }
 
   // ---------- persistence ----------
-  const cacheKey = () => `sc-media:${state.userId}:${state.peerId}`;
-  let saveTimer;
+  const PREFIX = 'sc-media:';
+  const myId = () => state.userId || (SCE.me && SCE.me.id ? String(SCE.me.id) : null);
+  const cacheKey = () => `${PREFIX}${state.userId}:${state.peerId}`;
+  let saveTimer = 0;
+  // The saved catalog covers one stretch of the conversation, per kind of
+  // message (p private, m bulk): from its oldest id (lo) to its newest (hi).
+  // Messages that came in since lie above it. A new visit reads down from the
+  // newest message until it meets the saved stretch ("joined"), then carries
+  // on below it — so nothing between two visits is ever skipped, and nothing
+  // already read is read again.
+  const KINDS = ['p', 'm'];
+  const saved = { lo: { p: null, m: null }, hi: { p: null, m: null }, joined: { p: false, m: false }, done: false };
+  const top = { p: null, m: null }; // newest id seen on this visit
+  const cursor = k => (k === 'p' ? state.cursorPrivate : state.cursorMass);
+  const setCursor = (k, v) => { if (k === 'p') state.cursorPrivate = v; else state.cursorMass = v; };
+  const least = (a, b) => (a == null ? b : b == null ? a : Math.min(a, b));
+  const most = (a, b) => (a == null ? b : b == null ? a : Math.max(a, b));
+  function forgetSaved() {
+    for (const k of KINDS) { saved.lo[k] = saved.hi[k] = top[k] = null; saved.joined[k] = false; }
+    saved.done = false;
+  }
+  function join() {
+    for (const k of KINDS) {
+      const cur = cursor(k);
+      if (saved.joined[k] || saved.hi[k] == null || cur == null || cur > saved.hi[k]) continue;
+      saved.joined[k] = true;
+      setCursor(k, least(cur, saved.lo[k]));
+    }
+    const kept = KINDS.filter(k => saved.hi[k] != null);
+    if (saved.done && kept.length && kept.every(k => saved.joined[k])) state.done = true;
+  }
+  function writeCache() {
+    clearTimeout(saveTimer); saveTimer = 0;
+    try {
+      if (!state.userId || !state.peerId) return;
+      // not joined yet: the saved stretch is still the one that is whole
+      const span = k => (saved.hi[k] != null && !saved.joined[k] ? [saved.lo[k], saved.hi[k]] : [cursor(k), most(top[k], saved.hi[k])]);
+      const p = span('p'), m = span('m');
+      localStorage.setItem(cacheKey(), JSON.stringify({
+        v: 1, cursorPrivate: p[0], cursorMass: m[0], topPrivate: p[1], topMass: m[1],
+        done: state.done, savedAt: Date.now(), items: [...state.items.values()],
+      }));
+    } catch (e) { /* quota — the catalog simply won't persist */ }
+  }
   function saveCache() {
     clearTimeout(saveTimer);
-    saveTimer = setTimeout(() => {
-      try {
-        if (!state.userId || !state.peerId) return;
-        localStorage.setItem(cacheKey(), JSON.stringify({
-          v: 1, cursorPrivate: state.cursorPrivate, cursorMass: state.cursorMass,
-          done: state.done, savedAt: Date.now(), items: [...state.items.values()],
-        }));
-      } catch (e) { /* quota — the catalog simply won't persist */ }
-    }, 400);
+    saveTimer = setTimeout(writeCache, 400);
   }
-  function loadCache() {
+  function readCache(key, peerId) {
     try {
-      const p = JSON.parse(localStorage.getItem(cacheKey()));
-      if (!p || !Array.isArray(p.items)) return;
+      const p = JSON.parse(localStorage.getItem(key));
+      if (!p || !Array.isArray(p.items)) return null;
       for (const it of p.items) {
         if (!it.type && it.kind) it.type = it.kind; // old userscript format
         if (!it.sig) it.sig = sig(it);
-        if (!state.items.has(it.key)) state.items.set(it.key, it);
+        if (!it.peerId) it.peerId = String(peerId);
       }
-      const min = (a, b) => (a == null ? b : b == null ? a : Math.min(a, b));
-      state.cursorPrivate = min(state.cursorPrivate, p.cursorPrivate);
-      state.cursorMass = min(state.cursorMass, p.cursorMass);
-      state.done = !!p.done;
-    } catch (e) {}
+      return p;
+    } catch (e) { return null; }
   }
+  function loadCache() {
+    const p = readCache(cacheKey(), state.peerId);
+    if (!p) return;
+    for (const it of p.items) if (!state.items.has(it.key)) state.items.set(it.key, it);
+    // catalogs saved before the newest id was kept: the newest item stands in
+    // for it, or the oldest id (then that kind is simply read through again)
+    const newest = { p: null, m: null };
+    for (const it of p.items) {
+      const id = Number(it.msgId);
+      if (!(id > 0)) continue;
+      const k = (it.mass != null ? it.mass : id < 1e9) ? 'm' : 'p';
+      newest[k] = most(newest[k], id);
+    }
+    const num = v => (typeof v === 'number' && isFinite(v) ? v : null);
+    saved.lo.p = num(p.cursorPrivate); saved.lo.m = num(p.cursorMass);
+    saved.hi.p = saved.lo.p == null ? null : (num(p.topPrivate) != null ? num(p.topPrivate) : most(newest.p, saved.lo.p));
+    saved.hi.m = saved.lo.m == null ? null : (num(p.topMass) != null ? num(p.topMass) : most(newest.m, saved.lo.m));
+    saved.done = !!p.done;
+  }
+
+  // Every conversation that was collected before, straight from the saved
+  // catalogs: the gallery can show another person without her chat being open.
+  let shelf = null; // peerId -> items[]
+  function library() {
+    const uid = myId();
+    if (!uid) return new Map();
+    if (shelf && shelf.uid === uid) return shelf.map;
+    const map = new Map(), pre = `${PREFIX}${uid}:`;
+    try {
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (!k || !k.startsWith(pre)) continue;
+        const peer = k.slice(pre.length);
+        if (!/^\d+$/.test(peer)) continue;
+        const p = readCache(k, peer);
+        if (p && p.items.length) map.set(peer, p.items);
+      }
+    } catch (e) {}
+    shelf = { uid, map };
+    return map;
+  }
+  const itemsOf = peer => (state.peerId && String(peer) === String(state.peerId) ? [...state.items.values()] : (library().get(String(peer)) || []));
 
   function reset(keepIds) {
     state.items.clear();
     state.cursorPrivate = state.cursorMass = null;
-    state.done = false; state.pages = 0; state.note = '';
+    state.done = false; state.pages = 0; state.note = ''; state.failed = false;
+    forgetSaved();
     if (!keepIds) state.userId = state.peerId = null;
   }
 
@@ -2275,6 +2547,8 @@
     const same = state.userId === userId && state.peerId === peerId;
     if (!same) {
       stopRequested = true; // abort a crawl of the previous conversation
+      if (saveTimer) writeCache(); // what was found in the one being left
+      shelf = null;
       reset(false);
       state.userId = userId; state.peerId = peerId;
       loadCache();
@@ -2282,17 +2556,23 @@
     try { state.apiOrigin = new URL(url, location.href).origin; } catch (e) {}
   }
 
-  function ingest(data) {
+  function ingest(data, keepCursor) {
     if (!data || !Array.isArray(data.messages)) return 0;
-    let added = 0;
+    let added = 0, touched = 0;
     for (const m of data.messages) {
-      if (m.kind === 'massMessage') state.cursorMass = state.cursorMass == null ? m.id : Math.min(state.cursorMass, m.id);
-      else state.cursorPrivate = state.cursorPrivate == null ? m.id : Math.min(state.cursorPrivate, m.id);
+      if (!keepCursor && typeof m.id === 'number') {
+        const k = m.kind === 'massMessage' ? 'm' : 'p';
+        setCursor(k, least(cursor(k), m.id));
+        top[k] = most(top[k], m.id);
+      }
       for (const it of extractItems(m)) {
-        if (!state.items.has(it.key)) { state.items.set(it.key, it); added++; }
+        const old = state.items.get(it.key);
+        if (!old) { state.items.set(it.key, it); added++; }
+        else if (old.full !== it.full || old.thumb !== it.thumb || old.stream !== it.stream || old.bought !== it.bought || old.mass == null) { renew(old, it); touched++; }
       }
     }
-    if (added) saveCache();
+    if (!keepCursor) join();
+    if (added || touched) saveCache();
     return added;
   }
 
@@ -2309,20 +2589,21 @@
     p.set('uniq', Math.random().toString(36).slice(2, 12));
     const url = `${state.apiOrigin}/api/front/v2/users/${state.userId}/conversations/${state.peerId}?${p}`;
     const before = { p: state.cursorPrivate, m: state.cursorMass };
+    const fail = note => { if (convo === cacheKey()) { state.note = note; state.failed = true; } return -1; };
     try {
       const res = await fetch(url, { credentials: 'include', headers: { Accept: 'application/json' } });
       if (convo !== cacheKey()) return 0; // conversation switched mid-request
-      if (!res.ok) { state.note = `Server answered ${res.status}, backing off`; return -1; }
+      if (!res.ok) return fail(`The site answered ${res.status}`);
       const d = await res.json();
-      if (!d || !Array.isArray(d.messages)) { state.note = 'Unexpected response, retrying'; return -1; }
+      if (convo !== cacheKey()) return 0;
+      if (!d || !Array.isArray(d.messages)) return fail('The site sent something unexpected');
       const added = ingest(d);
-      state.pages++; state.note = '';
+      state.pages++; state.note = ''; state.failed = false;
       const stuck = before.p === state.cursorPrivate && before.m === state.cursorMass;
       if (d.messages.length === 0 || stuck) { state.done = true; saveCache(); }
       return added;
     } catch (e) {
-      state.note = 'Network error, retrying';
-      return -1;
+      return fail('Could not reach the site');
     } finally {
       state.loading = false; changed();
     }
@@ -2336,7 +2617,7 @@
       while (!state.done && !stopRequested) {
         const r = await loadPage();
         if (r < 0) {
-          if (++errors >= 8) { state.note = 'Paused after repeated errors. Press Load all to resume.'; break; }
+          if (++errors >= 6) { state.note = (state.note ? state.note + '. ' : '') + 'Stopped after several tries.'; break; }
           await sleep(backoff);
           backoff = Math.min(backoff * 2, 20000);
           continue;
@@ -2349,47 +2630,157 @@
     }
   }
 
+  // ---------- a link that stopped working ----------
+  // The files are served from signed links that run out. The message is read
+  // again (one page, ending at it) and the item takes the new links. Each
+  // message is asked for at most once in half a minute.
+  const renewing = new Map();
+  function refresh(it) {
+    const uid = myId(), peer = it && (it.peerId || state.peerId);
+    if (!uid || !peer || !it.msgId) return Promise.resolve(null);
+    const k = `${peer}:${it.msgId}`;
+    if (renewing.has(k)) return renewing.get(k);
+    const job = (async () => {
+      try {
+        const isMass = x => (x.mass != null ? !!x.mass : Number(x.msgId) < 1e9); // bulk messages count from a far smaller number
+        const mass = isMass(it), live = String(peer) === String(state.peerId);
+        const own = mass ? 'beforeMassMessageId' : 'beforeMessageId', other = mass ? 'beforeMessageId' : 'beforeMassMessageId';
+        // A page is the newest messages below both marks, of both kinds. The
+        // mark of the other kind starts at the nearest item of that kind sent
+        // after this one; if the page still ends above the message, it is
+        // moved down by what came back — three pages at most.
+        const at = time(it);
+        let mark = null;
+        for (const x of itemsOf(peer)) {
+          if (isMass(x) === mass || time(x) < at) continue;
+          if (!mark || time(x) < time(mark)) mark = x;
+        }
+        let markId = mark ? Number(mark.msgId) + 1 : null, m = null;
+        // taken now: the page read below renews this very item on its way in
+        const was = it.full + '|' + it.thumb + '|' + it.stream + '|' + it.trailer;
+        for (let turn = 0; turn < 3 && !m; turn++) {
+          const p = new URLSearchParams();
+          p.set(own, String(Number(it.msgId) + 1));
+          if (markId != null) p.set(other, String(markId));
+          p.set('uniq', Math.random().toString(36).slice(2, 12));
+          const res = await fetch(`${state.apiOrigin}/api/front/v2/users/${uid}/conversations/${peer}?${p}`,
+            { credentials: 'include', headers: { Accept: 'application/json' } });
+          if (!res.ok) return null;
+          const d = await res.json();
+          if (!d || !Array.isArray(d.messages) || !d.messages.length) return null;
+          if (live && String(peer) === String(state.peerId)) ingest(d, true); // the neighbours' links are as old: renew them on the way
+          m = d.messages.find(x => String(x.id) === String(it.msgId) && (x.kind === 'massMessage') === mass) || null;
+          const low = d.messages.filter(x => (x.kind === 'massMessage') !== mass && typeof x.id === 'number').reduce((a, x) => Math.min(a, x.id), Infinity);
+          if (!isFinite(low) || low === markId) break;
+          markId = low;
+        }
+        const fresh = m && extractItems(m, peer).find(x => x.key === it.key);
+        if (!fresh) return null;
+        renew(it, fresh);
+        if (live && String(peer) === String(state.peerId)) { saveCache(); changed(); }
+        return { item: it, changed: was !== it.full + '|' + it.thumb + '|' + it.stream + '|' + it.trailer };
+      } catch (e) { return null; }
+    })();
+    renewing.set(k, job);
+    setTimeout(() => renewing.delete(k), 30000);
+    return job;
+  }
+
+  const nameOf = peer => (SCE.inbox && SCE.inbox.nameOf && SCE.inbox.nameOf(peer)) || (SCE.modelNames && SCE.modelNames[peer]) || '';
+  const MIME = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif', 'image/avif': 'avif',
+    'video/mp4': 'mp4', 'video/webm': 'webm', 'video/quicktime': 'mov', 'application/vnd.apple.mpegurl': 'm3u8', 'application/x-mpegurl': 'm3u8' };
+  const time = it => { const t = Date.parse(it.createdAt); return isNaN(t) ? 0 : t; };
+
   SCE.media = {
     state,
     urlPath,
+    isLocked, isPaid, nameOf,
     onConversation({ url, userId, peerId, data }) {
       setConversation(String(userId), String(peerId), url);
       ingest(data);
       changed();
     },
     loadAll,
-    resume() { state.done = false; state.note = ''; return loadAll(); },
+    // one more page of older messages (the gallery asks as its end comes near)
+    more() { return state.crawling ? Promise.resolve(0) : loadPage(); },
+    resume() { state.done = false; state.note = ''; state.failed = false; return loadAll(); },
     stop() { stopRequested = true; },
-    forget() {
-      try { localStorage.removeItem(cacheKey()); } catch (e) {}
-      stopRequested = true;
-      reset(true);
+    forget(peer) {
+      const other = peer && String(peer) !== String(state.peerId);
+      try { localStorage.removeItem(other ? `${PREFIX}${myId()}:${peer}` : cacheKey()); } catch (e) {}
+      shelf = null;
+      if (!other) { stopRequested = true; clearTimeout(saveTimer); saveTimer = 0; reset(true); }
       changed();
     },
-    // items for display: filtered, newest first, optionally de-duplicated
-    list({ filter = 'all', dedupe = true } = {}) {
-      let arr = [...state.items.values()];
-      if (filter === 'trailer') arr = arr.filter(it => it.type === 'video' && !it.stream && it.trailer); // locked videos the site sent a trailer for
-      else if (filter !== 'all') arr = arr.filter(it => it.type === filter);
-      arr.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
-      if (!dedupe) return { items: arr, hidden: 0 };
-      const seen = new Set(), out = [];
-      for (const it of arr) {
-        if (seen.has(it.sig)) continue;
-        seen.add(it.sig); out.push(it);
-      }
-      return { items: out, hidden: arr.length - out.length };
+    refresh,
+    // Everybody whose media is known: the open conversation first, then the
+    // saved ones, biggest first.
+    people() {
+      const out = [], cur = state.peerId ? String(state.peerId) : '';
+      if (cur) out.push({ peerId: cur, name: nameOf(cur), count: state.items.size, live: true });
+      const rest = [];
+      for (const [peer, items] of library()) if (peer !== cur) rest.push({ peerId: peer, name: nameOf(peer), count: items.length, live: false });
+      rest.sort((a, b) => b.count - a.count);
+      return out.concat(rest);
     },
+    // Items for display.
+    //   filter  all | photo | video | locked | trailer
+    //   peer    null: the open conversation · '*': everybody · an id: that person (from the saved catalog)
+    //   from    any | them | me
+    //   sort    new | old
+    // counts are per kind for what the other choices leave, so a badge is the
+    // number its chip would show.
+    list({ filter = 'all', dedupe = true, sort = 'new', peer = null, from = 'any', q = '' } = {}) {
+      let arr;
+      if (peer === '*') {
+        arr = [...state.items.values()];
+        const cur = state.peerId ? String(state.peerId) : '';
+        for (const [p, items] of library()) if (p !== cur) arr = arr.concat(items);
+      } else arr = itemsOf(peer || state.peerId || '');
+      if (from === 'me') arr = arr.filter(it => it.fromMe);
+      else if (from === 'them') arr = arr.filter(it => !it.fromMe);
+      const needle = String(q || '').trim().toLowerCase();
+      if (needle) arr = arr.filter(it => (it.title || '').toLowerCase().includes(needle) || (nameOf(it.peerId) || '').toLowerCase().includes(needle));
+      arr.sort((a, b) => time(b) - time(a) || (Number(b.msgId) - Number(a.msgId)) || (a.key < b.key ? -1 : 1));
+      let hidden = 0;
+      if (dedupe) {
+        const seen = new Set(), out = [];
+        for (const it of arr) {
+          if (seen.has(it.sig)) continue;
+          seen.add(it.sig); out.push(it);
+        }
+        hidden = arr.length - out.length;
+        arr = out;
+      }
+      const counts = { all: arr.length, photo: 0, video: 0, locked: 0, trailer: 0 };
+      for (const it of arr) {
+        counts[it.type === 'video' ? 'video' : 'photo']++;
+        if (isLocked(it)) counts.locked++;
+        if (it.type === 'video' && !it.stream && it.trailer) counts.trailer++;
+      }
+      if (filter === 'trailer') arr = arr.filter(it => it.type === 'video' && !it.stream && it.trailer);
+      else if (filter === 'locked') arr = arr.filter(isLocked);
+      else if (filter !== 'all') arr = arr.filter(it => it.type === filter);
+      if (sort === 'old') arr.reverse();
+      return { items: arr, hidden, counts };
+    },
+    // the file itself: the full picture, the video, or — locked — its trailer
     downloadUrl(it) {
       return it.type === 'photo' ? (it.full || it.thumb || '') : (it.stream || it.trailer || '');
     },
-    fileName(it) {
+    // sc_<who>_<date>_<time>_<title or kind>_<id>.<ext>; the type the server
+    // names (mime) decides the extension when it is known
+    fileName(it, mime) {
       const url = SCE.media.downloadUrl(it);
-      let ext = (urlPath(url).match(/\.([a-z0-9]{2,4})$/i) || [])[1];
-      if (!ext) ext = it.type === 'photo' ? 'jpg' : (it.isHls ? 'm3u8' : 'mp4');
-      const stamp = (it.createdAt || '').slice(0, 19).replace(/[:T]/g, '-') || it.msgId || 'media';
-      const t = (it.title || '').replace(/[^\w-]+/g, '_').slice(0, 40);
-      return `sc_${it.type}_${stamp}${t ? '_' + t : ''}.${ext}`;
+      let ext = MIME[String(mime || '').split(';')[0].trim().toLowerCase()];
+      if (!ext) ext = (urlPath(url).match(/\.(jpe?g|png|webp|gif|avif|mp4|m4v|mov|webm|m3u8)$/i) || [])[1];
+      if (!ext) ext = it.type === 'photo' ? 'jpg' : (/\.m3u8(\?|$)/i.test(url) ? 'm3u8' : 'mp4');
+      const clean = s => String(s || '').normalize('NFKD').replace(/[^\w-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 40);
+      const d = new Date(it.createdAt), two = n => String(n).padStart(2, '0');
+      const stamp = isNaN(d) ? '' : `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}_${two(d.getHours())}-${two(d.getMinutes())}-${two(d.getSeconds())}`;
+      const id = clean(String(it.key || it.msgId || '').replace(':', '-'));
+      const what = clean(it.title) || (it.type === 'photo' ? 'photo' : it.stream ? 'video' : 'trailer');
+      return ['sc', clean(nameOf(it.peerId)), stamp, what, id].filter(Boolean).join('_') + '.' + ext.toLowerCase().replace('jpeg', 'jpg');
     },
   };
 })();
@@ -3223,14 +3614,21 @@
   const SCE = globalThis.SCE;
   const ext = SCE.ext;
 
+  // Per instance, for the panel (ui.js):
+  //   auth      'ok' | 'trying' | 'pending' | 'failed' | 'offline'
+  //             ('pending' = StreaMonitor shows its approval popup and waits for a click)
+  //   authError short text for 'pending' / 'failed' / 'offline'
+  //   authVia   'token' (saved session) | 'extension' (approved on StreaMonitor) | 'default' (admin / admin)
   const S = (SCE.streamon = {
-    instances: [],   // [{ base, name, user, token, lastSeen, info }]
+    instances: [],   // [{ base, name, user, token, lastSeen, info, auth, authError, authVia }]
     active: '',      // base url of the chosen instance
+    picked: false,   // the user chose `active` (S.select); otherwise the first signed-in one is taken
     models: null,    // models on the active instance (from /api/models)
     busy: false,
     note: '',
     scanning: false,
     scanBases: '',   // "192.168.1, 10.0.0" — /24 ranges to probe besides localhost
+    scanPorts: [5000],
   });
   const changed = () => SCE.emit('streamon');
   const send = msg => new Promise(resolve => {
@@ -3238,31 +3636,241 @@
     catch (e) { resolve({ ok: false, status: 0, error: 'extension' }); }
   });
   const norm = u => String(u || '').trim().replace(/\/+$/, '').replace(/^(?!https?:\/\/)/, 'http://');
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const short = (t, n = 150) => { const s = String(t || '').replace(/\s+/g, ' ').trim(); return s.length > n ? s.slice(0, n - 1) + '…' : s; };
+
+  const SCAN_EVERY = 5 * 60e3;      // look for new recorders
+  const RETRY_FAILED = 30 * 60e3;   // try a refused sign-in again
+  const APPROVAL_WAIT = 120e3;      // how long one request waits for the click on StreaMonitor
+  const APPROVAL_POLL = 2000;
+  const DENIED_FOR = 24 * 3600e3;   // after "Deny", ask again only on Rescan
+  const timing = (S.timing = { SCAN_EVERY, RETRY_FAILED, APPROVAL_WAIT, APPROVAL_POLL });
 
   async function save() {
-    await SCE.storage.set('streamon', { instances: S.instances, active: S.active, scanBases: S.scanBases });
+    // the sign-in progress is of this page only; the result (token, authVia) is kept
+    const instances = S.instances.map(i => Object.assign({}, i, { auth: undefined, authError: undefined }));
+    await SCE.storage.set('streamon', { instances, active: S.active, picked: S.picked, scanBases: S.scanBases });
   }
+  let loaded = false;
   async function load() {
     const d = (await SCE.storage.get('streamon')) || {};
     S.instances = d.instances || [];
+    for (const i of S.instances) { i.auth = 'trying'; i.authError = ''; }
     S.active = d.active || (S.instances[0] && S.instances[0].base) || '';
+    S.picked = !!d.picked;
     S.scanBases = d.scanBases || '';
+    loaded = true;
   }
   const inst = base => S.instances.find(i => i.base === (base || S.active));
+  // the same server under its two local names
+  const alias = base => /\/\/127\.0\.0\.1(?=[:/]|$)/.test(base) ? base.replace('//127.0.0.1', '//localhost')
+    : /\/\/localhost(?=[:/]|$)/.test(base) ? base.replace('//localhost', '//127.0.0.1') : '';
 
-  async function api(method, path, body, base) {
+  async function api(method, path, body, base, retried) {
     const i = inst(base);
     if (!i) return { ok: false, status: 0, error: 'no-instance' };
     const r = await send({ type: 'smFetch', url: i.base + path, method, token: i.token, body });
-    if (r.status === 401) { i.token = ''; await save(); S.note = 'Login needed'; changed(); }
+    // session gone (StreaMonitor restarted, password changed): sign in again without a word, then repeat
+    if (r.status === 401 && !retried) {
+      i.token = ''; await save();
+      if (await connect(i.base)) return api(method, path, body, base, true);
+    }
     return r;
+  }
+
+  // ---------- automatic sign-in ----------
+  const setAuth = (i, auth, error, via) => {
+    i.auth = auth; i.authError = error || '';
+    if (via) i.authVia = via;
+    if (auth === 'ok') { i.failedAt = 0; i.alive = true; i.lastSeen = Date.now(); }
+    if (auth === 'failed') i.failedAt = Date.now();
+    changed();
+  };
+  // The first signed-in recorder becomes the active one, unless the user chose one that works.
+  async function pickActive() {
+    const cur = inst(S.active);
+    if (cur && (cur.auth === 'ok' || (S.picked && cur.auth !== 'failed' && cur.auth !== 'offline'))) return;
+    const first = S.instances.find(i => i.auth === 'ok');
+    if (!first || first === cur) return;
+    S.active = first.base; S.models = null;
+    await save(); changed();
+    S.refresh();
+  }
+
+  // This browser's key for StreaMonitor's "Always allow" list: made once, kept.
+  let clientId = '';
+  async function getClientId() {
+    if (clientId) return clientId;
+    let id = await SCE.storage.get('streamonClient');
+    if (!/^[A-Za-z0-9_-]{16,128}$/.test(id || '')) {
+      const b = new Uint8Array(24);
+      crypto.getRandomValues(b);
+      id = Array.from(b, x => x.toString(16).padStart(2, '0')).join('');
+      await SCE.storage.set('streamonClient', id);
+    }
+    return (clientId = id);
+  }
+
+  const tokenWorks = async (i, token) => {
+    const r = await send({ type: 'smFetch', url: i.base + '/api/status', token, timeout: 4000 });
+    return r.status === 200 && !!r.data && typeof r.data === 'object';
+  };
+  // Another tab may have signed in to this recorder already: take its session.
+  async function adoptStored(i) {
+    const d = (await SCE.storage.get('streamon')) || {};
+    const o = (d.instances || []).find(x => x.base === i.base);
+    if (!o || !o.token || o.token === i.token || o.token === 'open') return false;
+    if (!(await tokenWorks(i, o.token))) return false;
+    i.token = o.token; i.user = o.user || i.user;
+    return true;
+  }
+
+  async function viaDefault(i) {
+    for (const user of [...new Set([i.user || 'admin', 'admin'])]) {
+      const r = await send({ type: 'smFetch', url: i.base + '/api/auth/login', method: 'POST', body: { username: user, password: 'admin' } });
+      if (r.ok && r.data && r.data.token) { i.token = r.data.token; i.user = user; return true; }
+      if (r.status !== 401) break;
+    }
+    return false;
+  }
+
+  // POST /api/auth/extension: StreaMonitor gives a session at once to a browser on its
+  // "Always allow" list; for any other it shows a popup and answers 202 until
+  // somebody clicks. Builds without the route answer 404.
+  // -> true | { error } | { missing: true }
+  async function viaExtension(i, user) {
+    if (!user && i.extDenied && Date.now() - i.extDenied < DENIED_FOR) return { error: 'The request was denied on StreaMonitor. Press Rescan to ask again.' };
+    if (!user && i.extTimedOut && Date.now() - i.extTimedOut < timing.RETRY_FAILED) return { error: 'Nobody approved the request on StreaMonitor. Press Rescan to ask again.' };
+    const body = { clientId: await getClientId(), name: 'SC Enhancer' };
+    const until = Date.now() + timing.APPROVAL_WAIT;
+    for (;;) {
+      const r = await send({ type: 'smFetch', url: i.base + '/api/auth/extension', method: 'POST', body });
+      const msg = r.data && (r.data.error || r.data.message);
+      if (r.status === 200 && r.data && r.data.token) {
+        i.token = r.data.token; i.user = r.data.username || i.user; i.extDenied = 0; i.extTimedOut = 0;
+        return true;
+      }
+      if (r.status === 202) {
+        if (Date.now() > until) { i.extTimedOut = Date.now(); return { error: 'Nobody approved the request on StreaMonitor in time. Press Rescan to ask again.' }; }
+        setAuth(i, 'pending', `Approve the request on StreaMonitor (${i.name})`);
+        await sleep(timing.APPROVAL_POLL);
+        if (await adoptStored(i)) return true;
+        continue;
+      }
+      if (r.status === 404 || r.status === 405) return { missing: true };
+      if (r.status === 403 && /denied/i.test(msg || '')) i.extDenied = Date.now();
+      return { error: short(msg || (r.status ? `HTTP ${r.status}` : r.error || 'not reachable')) };
+    }
+  }
+
+  // One recorder: is it there, does a saved session still work, else sign in.
+  // Order: saved session, the default login (silent, covers an untouched
+  // StreaMonitor), then the extension sign-in, which may need one click on
+  // StreaMonitor. A browser that was approved before asks that way first.
+  async function chain(i, user) {
+    const p = await send({ type: 'smProbe', base: i.base });
+    if (!p) { i.alive = false; setAuth(i, 'offline', 'Not reachable'); return false; }
+    i.alive = true; i.lastSeen = Date.now();
+    if (p.info) i.info = p.info;
+    if (i.auth !== 'ok') setAuth(i, 'trying');
+    const done = async via => { setAuth(i, 'ok', '', via); await save(); await pickActive(); return true; };
+
+    if (!p.auth) { // no password set on this recorder: every call is accepted
+      if (!i.token) i.token = 'open';
+      return done('token');
+    }
+    if (i.token === 'open') i.token = '';
+    if (i.token) {
+      const r = await send({ type: 'smFetch', url: i.base + '/api/status', token: i.token, timeout: 4000 });
+      if (r.status === 200) return done(i.authVia === 'extension' || i.authVia === 'default' ? i.authVia : 'token');
+      // no answer is not a refusal: keep the session for the next try
+      if (r.status !== 401) { setAuth(i, 'offline', short(r.error || `HTTP ${r.status}`)); return false; }
+    }
+    if (await adoptStored(i)) return done('token');
+    i.token = '';
+
+    let ext = null;
+    if (i.authVia === 'extension') { ext = await viaExtension(i, user); if (ext === true) return done('extension'); }
+    if (await viaDefault(i)) return done('default');
+    if (!ext) { ext = await viaExtension(i, user); if (ext === true) return done('extension'); }
+
+    setAuth(i, 'failed', ext.missing ? 'This StreaMonitor build cannot approve extensions and the default login was refused. Enter its password.' : ext.error);
+    await save(); await pickActive();
+    return false;
+  }
+  const chains = new Map();
+  function connect(base, user) {
+    const i = inst(base);
+    if (!i) return Promise.resolve(false);
+    if (!chains.has(i.base)) {
+      chains.set(i.base, chain(i, !!user).catch(e => { setAuth(i, 'failed', short(e && e.message || e)); return false; }).finally(() => chains.delete(i.base)));
+    }
+    return chains.get(i.base);
+  }
+
+  // Sweep localhost and the local subnets (background.js smScan) and add what answers.
+  async function discover(user) {
+    if (S.scanning) return [];
+    S.scanning = true; if (user) S.note = ''; changed();
+    try {
+      await SCE.storage.set('streamonScanAt', Date.now());
+      const bases = S.scanBases.split(/[,\s]+/).filter(Boolean);
+      const r = await send({ type: 'smScan', bases, ports: S.scanPorts });
+      const found = ((r && r.found) || []).filter(f => inst(f.base) || !inst(alias(f.base)));
+      let added = 0;
+      for (const f of found) if (!inst(f.base)) { S.instances.push({ base: f.base, name: f.base.replace(/^https?:\/\//, ''), user: 'admin', token: '', lastSeen: Date.now(), alive: true, info: f.info, auth: 'trying', authError: '' }); added++; }
+      for (const f of found) { const i = inst(f.base); i.alive = true; i.lastSeen = Date.now(); }
+      if (!S.active && S.instances[0]) S.active = S.instances[0].base;
+      if (user) {
+        const nets = (r && r.subnets && r.subnets.length) ? ` on ${r.subnets.map(x => x + '.0/24').join(', ')}` : '';
+        S.note = found.length ? `${found.length} instance${found.length > 1 ? 's' : ''} found${nets}${added ? `, ${added} new` : ''}` :
+          `Nothing answered on port ${S.scanPorts.join('/')}${nets} (${r ? r.probed : 0} addresses tried). If the recorder is on another subnet, add its range below or its address by hand.`;
+      }
+      await save();
+      return found;
+    } finally { S.scanning = false; changed(); }
+  }
+
+  // Entry point, no input needed: sign in to every known recorder, look for
+  // new ones (at most once a minute across tabs here, every 5 minutes after),
+  // sign in to those too, and show the active one.
+  let connecting = null;
+  S.autoConnect = (opts = {}) => {
+    if (connecting) return connecting;
+    return (connecting = (async () => {
+      if (!loaded) await load();
+      changed();
+      // the active recorder shows its models as soon as it is signed in, whatever the others do
+      const signIn = base => connect(base, opts.user).then(ok => { if (ok && base === S.active) S.refresh(); return ok; });
+      const known = Promise.all(S.instances.map(i => signIn(i.base)));
+      const last = Number(await SCE.storage.get('streamonScanAt')) || 0;
+      const due = opts.scan === true || (opts.scan !== false && (!S.instances.length ? Date.now() - last > 20e3 : Date.now() - last > (opts.every || 60e3)));
+      if (due) {
+        const found = await discover(false);
+        await Promise.all(found.map(f => signIn(f.base)));
+      }
+      await known;
+      await pickActive();
+      const cur = inst();
+      if (cur && cur.auth === 'ok') await S.refresh();
+      return S.instances.filter(i => i.auth === 'ok').length;
+    })().finally(() => { connecting = null; }));
+  };
+  // Every minute: recorders that were offline, sign-ins that failed a while ago, and the 5-minute sweep.
+  async function upkeep() {
+    if (connecting || S.scanning || (typeof document !== 'undefined' && document.hidden)) return;
+    for (const i of S.instances) {
+      if (i.auth === 'offline' || (i.auth === 'failed' && Date.now() - (i.failedAt || 0) > timing.RETRY_FAILED)) connect(i.base);
+    }
+    const last = Number(await SCE.storage.get('streamonScanAt')) || 0;
+    if (Date.now() - last >= timing.SCAN_EVERY) S.autoConnect({ scan: true });
   }
 
   S.addInstance = async (url, name) => {
     const base = norm(url);
     if (!/^https?:\/\/[^/\s]+$/.test(base)) { S.note = 'Enter a URL like http://192.168.1.20:5000'; changed(); return false; }
     let i = inst(base);
-    if (!i) { i = { base, name: name || base.replace(/^https?:\/\//, ''), user: 'admin', token: '', lastSeen: 0 }; S.instances.push(i); }
+    if (!i) { i = { base, name: name || base.replace(/^https?:\/\//, ''), user: 'admin', token: '', lastSeen: 0, auth: 'trying', authError: '' }; S.instances.push(i); }
     if (!S.active) S.active = base;
     await save(); changed();
     S.probe(base);
@@ -3273,57 +3881,54 @@
     if (S.active === base) { S.active = S.instances[0] ? S.instances[0].base : ''; S.models = null; }
     await save(); changed();
   };
-  S.select = async base => { S.active = base; S.models = null; await save(); changed(); S.refresh(); };
+  S.select = async base => { S.active = base; S.picked = true; S.models = null; await save(); changed(); S.refresh(); };
 
-  // StreaMonitor ships with admin / admin; try that before asking for anything.
-  S.autoLogin = async base => {
-    const i = inst(base); if (!i || i.token || i.autoTried) return false;
-    i.autoTried = true;
-    const ok = await S.login(base, i.user || 'admin', 'admin', true);
-    if (!ok) { S.note = ''; changed(); }
-    return ok;
-  };
+  // Sign in to one recorder (saved session, default login, extension approval).
+  // Both names are kept for older callers.
+  S.autoLogin = base => connect(base);
   S.probe = async base => {
-    const i = inst(base); if (!i) return;
-    const r = await send({ type: 'smProbe', base: i.base });
-    i.alive = !!r; i.lastSeen = r ? Date.now() : i.lastSeen;
-    if (r && r.info) i.info = r.info;
-    changed();
-    if (r && !i.token) S.autoLogin(base);
+    const ok = await connect(base);
+    if (ok && inst(base) === inst()) S.refresh();
   };
 
+  // "Rescan": the sweep, with its result as a note, and a new try (popup
+  // included) for every recorder that is not signed in.
   S.scan = async () => {
     if (S.scanning) return;
-    S.scanning = true; S.note = ''; changed();
-    try {
-      const bases = S.scanBases.split(/[,\s]+/).filter(Boolean);
-      const r = await send({ type: 'smScan', bases, ports: [5000] });
-      const found = (r && r.found) || [];
-      let added = 0;
-      for (const f of found) if (!inst(f.base)) { S.instances.push({ base: f.base, name: f.base.replace(/^https?:\/\//, ''), user: 'admin', token: '', lastSeen: Date.now(), alive: true, info: f.info }); added++; }
-      for (const f of found) { const i = inst(f.base); i.alive = true; i.lastSeen = Date.now(); }
-      if (!S.active && S.instances[0]) S.active = S.instances[0].base;
-      for (const f of found) S.autoLogin(f.base);
-      const nets = (r && r.subnets && r.subnets.length) ? ` on ${r.subnets.map(x => x + '.0/24').join(', ')}` : '';
-      S.note = found.length ? `${found.length} instance${found.length > 1 ? 's' : ''} found${nets}${added ? `, ${added} new` : ''}` :
-        `Nothing answered on port 5000${nets} (${r ? r.probed : 0} addresses tried). If the recorder is on another subnet, add its range below or its address by hand.`;
-      await save();
-    } finally { S.scanning = false; changed(); }
+    for (const i of S.instances) { i.extDenied = 0; i.extTimedOut = 0; }
+    await discover(true);
+    await Promise.all(S.instances.filter(i => i.auth !== 'ok').map(i => connect(i.base, true)));
+    await pickActive();
+    const cur = inst();
+    if (cur && cur.auth === 'ok') S.refresh();
   };
 
-  // The user types the StreaMonitor credentials into the panel; only the token is kept.
+  // Manual fallback: the user types the StreaMonitor credentials into the panel; only the token is kept.
   S.login = async (base, user, password, silent) => {
     const i = inst(base); if (!i) return false;
     S.busy = true; changed();
     try {
       const r = await send({ type: 'smFetch', url: i.base + '/api/auth/login', method: 'POST', body: { username: user, password } });
-      if (r.ok && r.data && r.data.token) { i.token = r.data.token; i.user = user; i.alive = true; S.note = ''; await save(); S.refresh(); return true; }
+      if (r.ok && r.data && r.data.token) {
+        i.token = r.data.token; i.user = user; S.note = '';
+        setAuth(i, 'ok', '', 'token');
+        await save(); await pickActive(); S.refresh();
+        return true;
+      }
       if (!silent) S.note = r.status === 401 ? 'Wrong username or password' : `Login failed (${r.error || r.status})`;
       return false;
     } finally { S.busy = false; changed(); }
   };
 
-  S.refresh = async () => {
+  // One refresh at a time per recorder; callers that overlap share it.
+  let refreshing = null;
+  S.refresh = () => {
+    if (refreshing && refreshing.base === S.active) return refreshing.done;
+    const mine = (refreshing = { base: S.active, done: null });
+    mine.done = refreshNow().finally(() => { if (refreshing === mine) refreshing = null; });
+    return mine.done;
+  };
+  const refreshNow = async () => {
     const i = inst(); if (!i || !i.token) { S.models = null; changed(); return; }
     const r = await api('GET', '/api/models');
     S.models = r.ok && Array.isArray(r.data) ? r.data : null;
@@ -3492,11 +4097,13 @@
     await S.register(username, 'SC');
   };
 
+  // Starts by itself: nothing else has to call autoConnect.
   SCE.ready.then(async () => {
     await load();
     changed();
-    if (S.active) { S.probe(S.active); S.refresh(); }
+    S.autoConnect();
     setInterval(() => { if (S.active && !document.hidden) S.refresh(); }, 30000);
+    setInterval(upkeep, 60000);
   });
 })();
 
@@ -3516,76 +4123,115 @@
 
   // styles are scoped under .perf so they can live inside the panel's shadow root
   P.CSS = `
-    .perf{--good:#5fd08a;--warn:#f2b63c;flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;
+    .perf{--good:#97c02e;--warn:#feb601;--hot:#fa5365;flex:1;min-height:0;overflow-x:hidden;overflow-y:auto;overscroll-behavior:contain;
       padding:20px 16px 60px;display:flex;flex-direction:column;gap:18px;font-variant-numeric:tabular-nums}
-    .perf .wrap{max-width:1080px;width:100%;margin:0 auto;display:flex;flex-direction:column;gap:18px}
+    .perf .wrap{max-width:1080px;width:100%;margin:0 auto;display:flex;flex-direction:column;gap:18px;min-width:0}
+    .perf .wrap>*{min-width:0}
     .perf .top{display:flex;gap:18px;align-items:center;flex-wrap:wrap}
     .perf .avatar{width:84px;height:84px;border-radius:50%;object-fit:cover;background:var(--surface);border:2px solid var(--line);flex:none}
-    .perf .avatar.live{border-color:var(--accent);box-shadow:0 0 0 3px rgba(224,38,60,.25)}
-    .perf .who{flex:1;min-width:220px}
-    .perf .who h1{margin:0;font-size:24px;font-weight:700;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
-    .perf .who .meta{color:var(--dim);margin-top:4px;display:flex;gap:12px;flex-wrap:wrap;font-size:13px}
-    .perf .pill.live{background:rgba(224,38,60,.16);color:#ff6b7a}
+    .perf .avatar.live{border-color:#c22934;box-shadow:0 0 0 3px rgba(194,41,52,.3)}
+    .perf .who{flex:1;min-width:0}
+    .perf .who h1{margin:0;font-size:24px;line-height:1.2;font-weight:700;display:flex;gap:10px;align-items:center;flex-wrap:wrap;overflow-wrap:anywhere}
+    .perf .who .meta{color:var(--dim);margin-top:4px;display:flex;gap:4px 12px;flex-wrap:wrap;font-size:13px}
+    .perf .pill.live{background:rgba(194,41,52,.22);color:var(--hot)}
     .perf .share{display:flex;flex-direction:column;align-items:stretch;gap:8px;flex:1 1 100%;width:100%;min-width:0;height:auto;min-height:0;overflow:visible;
-      background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:10px 14px}
+      background:var(--surface);border-radius:12px;padding:10px 14px}
     .perf .top{align-items:flex-start}
     .perf .top .who{flex:1 1 220px}
     .perf .top .share{flex-basis:100%}
-    .perf .share label{color:var(--dim);font-size:12.5px}
-    .perf .share .field{width:76px;border-radius:10px}
+    .perf .share label{color:var(--dim);font-size:12px}
     .perf .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px}
     .perf .stat{padding:14px 16px}
     .perf .stat .l{font-size:12px}
-    .perf .stat .v{font-size:24px;font-weight:700;margin-top:3px}
+    .perf .stat .v{font-size:24px;line-height:1.2;font-weight:700;margin-top:3px;overflow-wrap:anywhere}
     .perf .stat .s{font-size:12px;margin-top:2px}
-    .perf .stat.room .v{color:var(--warn)}.perf .stat.cut .v{color:var(--good)}.perf .stat.me .v{color:var(--accent)}
-    .perf h2{margin:0 0 8px;font-size:12.5px;letter-spacing:.02em;text-transform:uppercase}
-    .perf .card{padding:14px 16px}
+    .perf .stat.room .v{color:var(--warn)}.perf .stat.cut .v{color:var(--good)}.perf .stat.me .v{color:var(--hot)}
+    .perf h2{margin:0 4px 8px;font-size:12px;line-height:16px;font-weight:600}
+    .perf .card{padding:14px 16px;overflow-x:auto}
     .perf .moneybar{display:flex;height:14px;border-radius:7px;overflow:hidden;background:var(--raise);margin:10px 0 8px}
     .perf .moneybar i{display:block;height:100%}
-    .perf .legend{display:flex;gap:18px;flex-wrap:wrap;font-size:12.5px}
+    .perf .legend{display:flex;gap:6px 18px;flex-wrap:wrap;font-size:12px}
     .perf .legend b{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:6px;vertical-align:-1px}
     .perf table{width:100%;border-collapse:collapse}
     .perf th,.perf td{padding:8px 10px;text-align:right;border-top:1px solid var(--line);white-space:nowrap}
     .perf th{color:var(--dim);font-weight:600;font-size:12px;border-top:0}
-    .perf th:first-child,.perf td:first-child{text-align:left;white-space:normal;width:100%}
+    .perf th:first-child,.perf td:first-child{text-align:left;white-space:normal;width:100%;overflow-wrap:anywhere}
     .perf td.cut{color:var(--good);font-weight:600}
     .perf td.cost{color:var(--dim)}
     .perf .tbar{display:inline-block;width:120px;height:6px;border-radius:3px;background:var(--raise);vertical-align:middle;margin-right:8px;overflow:hidden}
-    .perf .tbar i{display:block;height:100%;background:var(--accent)}
-    .perf .two{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:18px}
+    .perf .tbar i{display:block;height:100%;background:#79943d}
+    .perf .two{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(320px,100%),1fr));gap:18px}
+    .perf .two>*{min-width:0}
     .perf .btn.primary{text-decoration:none;display:inline-flex;align-items:center}
     .perf .details{display:flex;flex-direction:column;gap:6px}
     .perf .drow{display:flex;gap:10px;align-items:baseline;justify-content:space-between;font-size:12.5px}
     .perf .drow>span:first-child{flex:0 0 auto}
-    .perf .drow>span:last-child{text-align:right}
+    .perf .drow>span:last-child{text-align:right;min-width:0;overflow-wrap:anywhere}
     .perf .drow.col{flex-direction:column;align-items:stretch;gap:4px}
     .perf .drow.col>span:last-child{text-align:left}
     .perf .tags{display:flex;flex-wrap:wrap;gap:4px}
-    .perf .tags .pill{font-size:11px;font-weight:550}
-    .perf .field.pct{width:64px;text-align:right}
+    .perf .tags .pill{font-size:11px;font-weight:500}
+    .perf .field.pct{width:68px;flex:none;text-align:right;padding:0 10px}
     .perf .field.pct:disabled{opacity:.4}
-    .perf .kindwrap{display:flex;flex-direction:column;gap:6px;align-items:stretch;width:100%}
+    .perf .kindwrap{display:flex;flex-direction:column;gap:6px;align-items:stretch;width:100%;min-width:0}
     .perf .kindrow{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
     .perf .splitlist{display:flex;flex-direction:column;gap:6px}
-    .perf .splitrow{display:flex;gap:6px;align-items:center}
+    .perf .splitrow{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
     .perf .splitrow.off .field{opacity:.45}
     .perf .splitrow .field[type=text]{flex:1;min-width:80px}
-    .perf .sw{position:relative;width:34px;height:20px;flex:none;border-radius:10px;border:0;background:#3a404c;padding:0;cursor:pointer}
-    .perf .sw::after{content:"";position:absolute;top:3px;left:3px;width:14px;height:14px;border-radius:50%;background:#fff;transition:transform .12s}
-    .perf .sw[aria-checked="true"]{background:var(--good)}
-    .perf .sw[aria-checked="true"]::after{transform:translateX(14px)}
+    .perf .sw{position:relative;width:44px;height:24px;flex:none;border-radius:12px;border:0;background:#5b5b5b;padding:0;cursor:pointer}
+    .perf .sw::after{content:"";position:absolute;top:4px;left:4px;width:16px;height:16px;border-radius:50%;background:#f8f8f8;transition:transform .36s ease-in-out}
+    .perf .sw[aria-checked="true"]{background:#79943d}
+    .perf .sw[aria-checked="true"]::after{transform:translateX(20px)}
     .perf td .kindwrap{min-width:230px}
     .perf .stat.studio .v{color:var(--warn)}
     .perf .bad{color:var(--bad)}
-    .perf .seg.kind{display:inline-flex;border:1px solid var(--line);border-radius:8px;overflow:hidden}
-    .perf .seg.kind button{height:28px;padding:0 9px;border:0;background:transparent;color:var(--dim);font-weight:550;font-size:12px}
-    .perf .seg.kind button.on{background:var(--raise);color:inherit}
-    .perf .x{width:26px;height:26px;border-radius:7px;border:0;background:transparent;color:var(--dim);font-size:14px}
+    .perf .seg.kind{display:inline-flex;flex:none;padding:2px;border:0;border-radius:2rem;background:#000;overflow:hidden}
+    .perf .seg.kind button{height:28px;padding:0 10px;border:0;border-radius:2rem;background:transparent;color:var(--dim);font-weight:500;font-size:12px;white-space:nowrap}
+    .perf .seg.kind button.on{background:#5b5b5b;color:#fff}
+    .perf .x{width:28px;height:28px;border-radius:50%;border:0;background:transparent;color:var(--dim);font-size:14px;flex:none}
     .perf .x:hover{background:var(--raise);color:inherit}
     .perf .addrow{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:10px 10px 0}
-    .perf tr.cur td{background:rgba(224,38,60,.06)}
-    @media (max-width:600px){.perf .who h1{font-size:20px}.perf .stat .v{font-size:20px}}
+    .perf .addrow .small{flex:1 1 100%}
+    .perf tr.cur td{background:rgba(121,148,61,.1)}
+    /* the performers list as stacked rows: in the narrow panel always, elsewhere on a phone */
+    .perf table.ptable.side,.perf table.ptable.side tbody{display:block}
+    .perf table.ptable.side thead{display:none}
+    .perf table.ptable.side tr{display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;padding:10px;border-top:1px solid var(--line)}
+    .perf table.ptable.side tr:first-child{border-top:0}
+    .perf table.ptable.side td{display:block;border:0;padding:0;width:auto;text-align:left;white-space:normal;min-width:0}
+    .perf table.ptable.side td:empty{display:none}
+    .perf table.ptable.side td:first-child{flex:1 1 60%;font-weight:600}
+    .perf table.ptable.side td.kind{flex:1 1 100%;order:5}
+    .perf table.ptable.side td.rm{flex:none;order:1}
+    .perf table.ptable.side td[data-l]{order:6;font-size:12px}
+    .perf table.ptable.side td[data-l]::before{content:attr(data-l) " ";color:var(--dim);font-weight:400}
+    .perf table.ptable.side td .kindwrap{min-width:0}
+    @media (max-width:768px){
+      .perf{padding:14px 12px 48px}
+      .perf .who h1{font-size:20px}.perf .stat .v{font-size:20px}
+      .perf .avatar{width:64px;height:64px}
+      .perf .card{padding:10px 12px}
+      .perf th,.perf td{padding:7px 6px;font-size:12px}
+      .perf .tbar{width:36px;margin-right:6px}
+      .perf .stats{grid-template-columns:repeat(auto-fit,minmax(140px,1fr))}
+      .perf .seg.kind button,.perf .x{height:40px}
+      .perf .x{width:40px}
+      .perf .seg.kind button{padding:0 14px;font-size:13px}
+      .perf .sw::before{content:"";position:absolute;inset:-8px -2px}
+      .perf table.ptable,.perf table.ptable tbody{display:block}
+      .perf table.ptable thead{display:none}
+      .perf table.ptable tr{display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;padding:10px 4px;border-top:1px solid var(--line)}
+      .perf table.ptable tr:first-child{border-top:0}
+      .perf table.ptable td{display:block;border:0;padding:0;width:auto;text-align:left;white-space:normal;min-width:0;font-size:13px}
+      .perf table.ptable td:empty{display:none}
+      .perf table.ptable td:first-child{flex:1 1 60%;font-weight:600}
+      .perf table.ptable td.kind{flex:1 1 100%;order:5}
+      .perf table.ptable td.rm{flex:none;order:1}
+      .perf table.ptable td[data-l]{order:6;font-size:12px}
+      .perf table.ptable td[data-l]::before{content:attr(data-l) " ";color:var(--dim);font-weight:400}
+      .perf table.ptable td .kindwrap{min-width:0}
+    }
   `;
 
   // Base look for the view when it sits in the site's own page (light DOM):
@@ -3665,6 +4311,22 @@
     .sce-income .bar{height:6px;border-radius:3px;background:var(--raise);overflow:hidden;flex:1}
     .sce-income .bar i{display:block;height:100%;background:var(--accent);border-radius:3px}
     .sce-income.sce-rectab .perf{gap:14px}
+    /* the recorder tab's layout helpers (ui.js tabRec) */
+    .sce-income .row.rwrap{flex-wrap:wrap;padding:6px 0}
+    .sce-income .row.rwrap>.acts{flex:1 1 100%}
+    .sce-income .row>.grow{flex:1 1 auto}
+    .sce-income .row.rwrap>.grow{flex:1 1 0}
+    .sce-income .row>.pill{flex:0 1 auto;min-width:0}
+    .sce-income .row>.lbl{flex:1 0 auto}
+    .sce-income .row.rwrap>.acts.fit{flex:0 1 auto}
+    .sce-income .row>.btn:not(.grow),.sce-income .row>.x{flex:none}
+    .sce-income .stack{display:flex;flex-direction:column;min-width:0}
+    .sce-income .stack>*{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .sce-income .acts{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+    .sce-income .tick{display:inline-flex;align-items:center;justify-content:center;width:32px;height:32px;flex:none;cursor:pointer}
+    .sce-income .btn.small{height:28px;padding:0 10px;font-size:12px}
+    .sce-income .btn.link{background:transparent;border-color:transparent;height:auto;min-height:32px;padding:4px 8px;text-align:left}
+    .sce-income .card.list{padding:4px 10px}
     /* REC badge on the site's own model cards */
     .sce-rec-badge{position:absolute;left:8px;top:8px;z-index:3;padding:2px 7px;border-radius:6px;font:700 11px/1.3 system-ui,sans-serif;letter-spacing:.04em;pointer-events:none;
       background:#3a3f4a;color:#d9dce3;border:1px solid #5b6270}
@@ -3831,18 +4493,18 @@
     };
     return h('div', null, h('h2', { text: `Performers you track · ${list.length}` }), h('div', { class: 'card', style: 'padding:6px 4px 10px' },
       h('div', { class: 'small muted', style: 'padding:4px 10px 8px', text: 'The site has already taken its part of every token. An independent model keeps the whole payout; a studio model only the percent her studio leaves her. Unlisted models count as independent.' }),
-      h('table', null,
+      h('table', { class: 'ptable' + (side ? ' side' : '') },
         h('thead', null, h('tr', null, h('th', { text: 'Model' }), h('th', { text: 'Works' }), side ? null : h('th', { text: 'Tipped while you watched' }), h('th', { text: 'Payout' }), h('th', { text: 'She keeps' }), side ? null : h('th', { text: 'From you' }), h('th'))),
         h('tbody', null, list.map(r => h('tr', { class: r.id === currentId ? 'cur' : '' },
           h('td', { title: r.name }, r.name || `Model ${r.id}`, r.id === currentId && !side ? h('span', { class: 'pill', style: 'margin-left:8px', text: 'this room' }) : null,
             !r.sh.tracked ? h('span', { class: 'pill', style: 'margin-left:8px', text: 'not listed' }) : null),
-          h('td', null, kindControl(r.id, r.name, r.sh, side)),
-          side ? null : h('td', { text: fmt.tk(r.room) }),
-          h('td', { title: fmt.tk(r.room), text: fmt.dollars(r.room) }),
-          h('td', { class: 'cut', title: r.sh.split ? r.sh.parts.map(p => `${p.name} ${p.pct}%`).join(' · ') : '',
+          h('td', { class: 'kind' }, kindControl(r.id, r.name, r.sh, side)),
+          side ? null : h('td', { 'data-l': 'Tipped', text: fmt.tk(r.room) }),
+          h('td', { 'data-l': 'Payout', title: fmt.tk(r.room), text: fmt.dollars(r.room) }),
+          h('td', { class: 'cut', 'data-l': 'She keeps', title: r.sh.split ? r.sh.parts.map(p => `${p.name} ${p.pct}%`).join(' · ') : '',
             text: r.sh.split ? r.sh.parts.map(p => `${(p.name || '?').split(/[\s_-]/)[0]} ${fmt.part(r.room, p.pct)}`).join(' · ') : fmt.kept(r.room, r.id) + (r.sh.studio ? ` (${r.sh.pct}%)` : '') }),
-          side ? null : h('td', { class: 'cost', text: r.mine ? `${fmt.tk(r.mine)} → ${fmt.kept(r.mine, r.id)} to her` : '—' }),
-          h('td', null, r.sh.tracked && r.id !== currentId ? h('button', { type: 'button', class: 'x', text: '✕', title: 'Remove from the list', 'aria-label': `Remove ${r.name || r.id}`,
+          side ? null : h('td', { class: 'cost', 'data-l': 'From you', text: r.mine ? `${fmt.tk(r.mine)} → ${fmt.kept(r.mine, r.id)} to her` : '—' }),
+          h('td', { class: 'rm' }, r.sh.tracked && r.id !== currentId ? h('button', { type: 'button', class: 'x', text: '✕', title: 'Remove from the list', 'aria-label': `Remove ${r.name || r.id}`,
             onclick: () => SCE.forgetShare(r.id) }) : null))))),
       h('div', { class: 'addrow' }, nameField, addSeg, addPct, addBtn, msg)),
       side ? null : peopleCard(list));
@@ -3918,7 +4580,18 @@
     if (!info.loaded) wrap.append(h('div', { class: 'small muted', text: 'Loading her details from the site…' }));
     if (info.error) wrap.append(h('div', { class: 'card muted', text: info.error }));
 
-    wrap.append(h('div', null, h('h2', { text: `Income while you watched · ${m.count} tips since ${new Date(SCE.counter.since).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}` }),
+    // two-step reset of her numbers (store keeps the seen tip ids, so a reload can't recount)
+    let armed = 0;
+    const resetBtn = h('button', { class: 'btn quiet small', type: 'button', text: 'Reset', title: `Start ${first}'s numbers again from zero`, onclick: () => {
+      if (!armed) { resetBtn.textContent = 'Sure? Reset'; armed = setTimeout(() => { armed = 0; resetBtn.textContent = 'Reset'; }, 3000); return; }
+      clearTimeout(armed); armed = 0;
+      SCE.count.resetModel(modelId);
+      if (SCE.toast) SCE.toast(`${first}'s numbers reset`);
+    } });
+    const since = Math.max(SCE.counter.since || 0, m.since || 0);
+    wrap.append(h('div', null, h('div', { style: 'display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap' },
+      h('h2', { text: `Income while you watched · ${m.count} tips since ${new Date(since).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}` }),
+      m.room || m.count || m.mine || m.showSec || m.awaySec || m.awayEst ? resetBtn : null),
       h('div', { class: 'stats' },
         stat('Room was tipped', tk(m.room), `${money(m.room)} paid out by the site`, 'room'),
         sh.split
@@ -4060,36 +4733,42 @@
   const CSS = `
     /* the picture layer only: it sits over her video but under the site's own
        controls, which stay on top and keep working */
+    :where([data-sce-host]){position:relative}
     .sce-stage{position:absolute;inset:0;pointer-events:none;border-radius:inherit;overflow:hidden}
     .sce-stage canvas{position:absolute;inset:0;width:100%;height:100%;display:block;background:#000;
       pointer-events:auto;touch-action:none;cursor:grab;z-index:1}
     .sce-stage canvas.sce-dragging{cursor:grabbing}
-    /* our buttons live in the site's own control row and borrow its look, so
-       they appear and fade with the rest of its controls */
+    /* Our VR choices sit in the layer the site always keeps on show, in one
+       row that starts right after the site's own VR button and is drawn like
+       it (8px corners, small bold capitals on half-black). The row is only
+       there while her VR feed is on, or while there is something to say; it
+       is one line that scrolls sideways rather than wrap over the picture,
+       and it steps aside entirely (the room menu has the same choices) when
+       it would touch one of the site's controls. */
     /* the site's control layers are see-through to the pointer, with only its
        own pieces taking clicks, so ours have to say they take them too */
-    .sce-prow{position:absolute;right:10px;bottom:10px;z-index:6;display:flex;align-items:center;
-      gap:6px;flex-wrap:wrap;justify-content:flex-end;pointer-events:none}
-    .sce-prow>*{pointer-events:auto}
-    /* the stream details move in beside them, laid out along the row */
-    .sce-prow .sce-hud{position:relative;top:auto;left:auto;flex-direction:row;align-items:center;z-index:auto}
-    .sce-prow .sce-hud .sce-stats,.sce-prow .sce-hud .sce-adjust{position:absolute;right:0;bottom:100%;
-      margin-bottom:8px;z-index:2}
-    .sce-vrbtn{appearance:none;border:0;background:rgba(0,0,0,.62);color:#fff;font:inherit;font-weight:600;
-      font-size:13px;cursor:pointer;height:28px;padding:0 10px;border-radius:14px;line-height:1;
-      white-space:nowrap;pointer-events:auto}
-    .sce-vrbtn:hover{background:rgba(0,0,0,.85)}
+    .sce-prow{position:absolute;left:14px;bottom:14px;z-index:1;display:flex;align-items:center;gap:6px;
+      flex-wrap:nowrap;max-width:calc(100% - 28px);overflow-x:auto;overflow-y:hidden;scrollbar-width:none;
+      pointer-events:none;font-family:inherit}
+    .sce-prow::-webkit-scrollbar{display:none}
+    .sce-prow>*{pointer-events:auto;flex:none}
+    .sce-prow.sce-prow--idle,.sce-prow.sce-prow--aside{display:none}
+    .sce-vrbtn{appearance:none;box-sizing:border-box;border:0;background:rgba(0,0,0,.5);color:#fff;font:inherit;font-weight:700;
+      font-size:12px;text-transform:uppercase;cursor:pointer;height:34px;padding:0 12px;border-radius:8px;line-height:1;
+      white-space:nowrap;pointer-events:auto;-webkit-tap-highlight-color:transparent;transition:background-color .12s}
+    .sce-vrbtn:hover{background:rgba(0,0,0,.75)}
     .sce-vrbtn:active{background:rgba(255,255,255,.35)}
-    .sce-vrbtn.on{background:rgba(255,255,255,.3);color:#fff}
-    /* the main choice reads as the main choice */
-    .sce-vrbtn.sce-vrmain{font-weight:800;letter-spacing:.04em}
-    .sce-vrbtn.sce-vrmain.on{background:#e8365d}
-    .sce-vrtag{font:12px/1.35 system-ui,-apple-system,"Segoe UI",sans-serif;color:#fff;opacity:.8;
-      white-space:nowrap;align-self:center;padding:4px 8px;border-radius:12px;background:rgba(0,0,0,.5)}
+    .sce-vrbtn.on{background:#f8f8f8;color:#101010}
+    .sce-vrbtn:focus-visible{outline:2px solid #fff;outline-offset:1px}
+    .sce-vrbtn[hidden],.sce-vrtag[hidden]{display:none}
+    .sce-vrtag{font-size:12px;line-height:1.35;color:#fff;opacity:.8;
+      white-space:nowrap;align-self:center;padding:4px 8px;border-radius:8px;background:rgba(0,0,0,.5);pointer-events:none}
     .sce-vrtag:empty{display:none}
-    .sce-vrmsg{font:12px/1.35 system-ui,-apple-system,"Segoe UI",sans-serif;color:#fff;max-width:420px;
-      padding:5px 10px;border-radius:12px;background:rgba(190,40,40,.92)}
+    .sce-vrmsg{font-size:12px;line-height:1.35;color:#fff;max-width:min(420px,70vw);white-space:normal;
+      padding:6px 10px;border-radius:8px;background:rgba(195,51,67,.94);pointer-events:none}
     .sce-vrmsg:empty{display:none}
+    @media (max-width:1023px),(pointer:coarse){.sce-vrbtn{height:40px;padding:0 14px}.sce-vrtag{display:none}}
+    @media (max-width:479px){.sce-prow{gap:4px}.sce-vrbtn{padding:0 8px;font-size:11px;letter-spacing:0;min-width:40px}}
     /* her VR feed shown as it is sent: both eyes, the way the two cameras saw
        it. While we are unwrapping instead, it only feeds the canvas. */
     .sce-vrraw{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000;
@@ -4113,7 +4792,18 @@
     if (text != null) n.textContent = text;
     return n;
   };
-  const say = t => { P.note = t || ''; if (msg) msg.textContent = P.note; };
+  // What we have to say goes in our row on the player (and the room menu shows
+  // it too). A note left after falling back to the flat room has nothing to
+  // stay beside, so it leaves by itself.
+  let sayTimer = 0;
+  const say = t => {
+    P.note = t || '';
+    if (msg) msg.textContent = P.note;
+    clearTimeout(sayTimer);
+    if (P.note) sayTimer = setTimeout(() => { if (P.mode === 'flat') say(''); }, 9000);
+    layoutRow();
+    if (SCE.emit) SCE.emit('player');
+  };
 
   // What she is sending, when the room says so: a fish-eye picture with both
   // eyes in the one frame. Only then is unwrapping it worth offering.
@@ -4407,10 +5097,11 @@
     if (!bar || !video) return;
     const isVr = isVrRoom();
     const onVr = P.mode !== 'flat';
-    // first the choice between the flat room and her VR feed …
-    btnVr.hidden = !isVr;
+    // first the choice between the flat room and her VR feed. The site's own
+    // VR button makes that choice when we answer it, so ours only shows where
+    // the site has none (or its button is left to the site).
+    btnVr.hidden = !isVr || (!!siteVrButton() && !!SCE.settings.vrTakeover);
     btnVr.classList.toggle('on', onVr);
-    btnVr.textContent = onVr ? 'VR' : 'VR';
     btnVr.title = onVr ? 'Back to the flat room' : 'Watch her VR feed instead of the flat room';
     // … then, only once it is on, how to show it
     for (const [b, m] of [[btnLook, 'look'], [btnPair, 'pair'], [btnEye, 'eye']]) {
@@ -4428,6 +5119,9 @@
     tag.textContent = (h ? (vrVideo && w ? w + '×' + h : h + 'p') : '') +
       (vrVideo ? ' · her VR feed' : '') +
       (g && g.known ? ` · ${Math.round(g.hAngle)}°` : '');
+    // nothing to say about the flat room: the room button has its size
+    tag.hidden = !onVr;
+    layoutRow();
   }
   // Every control is a named action, so the one handler at the top of the page
   // can run it no matter what the site does with the event on the way down.
@@ -4445,6 +5139,7 @@
     if (!fn) return;
     try { fn(); } catch (e) { console.error('[SCE]', e); }
     paintBar();
+    if (SCE.emit) SCE.emit('player');
   }
   // The site's own row of buttons, where ours belong. Its play, sound, quality
   // and full-screen already drive the element we are driving, so we add only
@@ -4472,18 +5167,15 @@
     msg = el('span', 'sce-vrmsg');
     tag = el('span', 'sce-vrtag');
     btnVr = press('VR', 'Watch her VR feed instead of the flat room', 'vr');
-    btnVr.classList.add('sce-vrmain');
     btnLook = press('Flat VR', 'The fish-eye opened out flat — drag to look about, wheel to zoom', 'look');
     btnPair = press('Both eyes', 'Exactly as it is sent: the two cameras side by side, nothing bent', 'pair');
     btnEye = press('One eye', 'One of the two cameras, filling the screen, still untouched', 'eye');
     btnCentre = press('Recentre', 'Back to the middle, at the usual width (or press the wheel)', 'centre');
-    bar = [msg, tag, btnVr, btnLook, btnPair, btnEye, btnCentre];
+    bar = [btnVr, btnLook, btnPair, btnEye, btnCentre, tag, msg];
   }
   // The site redraws its controls as it pleases, so ours are put back whenever
-  // they go missing — and only where they belong, in its own row.
-  // One row of our own, inside the layer the site always keeps on show. The
-  // stream details move in beside the buttons, so everything we add to the
-  // player sits together instead of floating in a corner of the picture.
+  // they go missing — and only where they belong: one row of our own, inside
+  // the layer the site always keeps on show, beside its own VR button.
   function placeButtons() {
     if (!bar) buildButtons();
     let layer = null;
@@ -4491,17 +5183,76 @@
     if (!layer) return false;
     if (!prow || !prow.isConnected || prow.parentElement !== layer) {
       if (!prow) {
-        prow = el('div', 'sce-prow');
+        prow = el('div', 'sce-prow sce-prow--idle');
         prow.setAttribute('data-sce', 'playerrow');
       }
       layer.append(prow);
     }
     for (const n of bar) if (n.parentElement !== prow) prow.append(n);
-    const hud = document.querySelector('.sce-hud');
-    if (hud && hud.parentElement !== prow) prow.insertBefore(hud, prow.firstChild);
+    layoutRow();
     return true;
   }
+  const siteVrButton = () => {
+    const b = document.querySelector('.player-controls-user__watch-vr, .ViewCamPlayer .watch-vr, .player-wrapper .watch-vr');
+    return b && b.getClientRects().length ? b : null;
+  };
+  // Where the row goes, and whether it shows at all. It starts where the
+  // site's own VR button ends, on that button's line; without one it takes the
+  // corner that button would have had. Then it is checked against every one of
+  // the site's controls in the player: touching any of them, it steps aside.
+  const SITE_CONTROLS = 'button, a[href], [role="button"], input, select, .player-controls-user__button';
+  const hits = (a, b) => a.left < b.right - 1 && a.right > b.left + 1 && a.top < b.bottom - 1 && a.bottom > b.top + 1;
+  function layoutRow() {
+    if (!prow || !prow.isConnected) return;
+    const idle = !bar.some(n => !n.hidden && (n.tagName === 'BUTTON' || n.textContent));
+    prow.classList.toggle('sce-prow--idle', idle);
+    prow.classList.remove('sce-prow--aside');
+    if (idle) return;
+    const layer = prow.parentElement, lr = layer.getBoundingClientRect();
+    if (!lr.width || !lr.height) return;
+    const vr = siteVrButton();
+    const s = prow.style;
+    if (vr) {
+      const r = vr.getBoundingClientRect();
+      const left = Math.round(r.right - lr.left + 8);
+      s.left = left + 'px';
+      s.bottom = Math.max(4, Math.round(lr.bottom - r.bottom - (prow.offsetHeight - r.height) / 2)) + 'px';
+      s.maxWidth = Math.max(0, Math.round(lr.width - left - 14)) + 'px';
+    } else { s.left = ''; s.bottom = ''; s.maxWidth = ''; }
+    const pr = prow.getBoundingClientRect();
+    // no room for even one choice beside the site's button: the menu has them
+    let aside = pr.width < 96 && prow.scrollWidth > pr.width + 1;
+    if (!aside) {
+      const host = layer.closest('.player-controls-user, .player-controls-layers') || layer;
+      // every control the site has in the player counts, shown or not: the
+      // ones it fades in on hover or tap must find their place free too
+      for (const c of (host.parentElement || host).querySelectorAll(SITE_CONTROLS)) {
+        if (prow.contains(c) || !c.getClientRects().length) continue;
+        if (hits(pr, c.getBoundingClientRect())) { aside = true; break; }
+      }
+    }
+    prow.classList.toggle('sce-prow--aside', aside);
+    watchControls(layer);
+  }
+  // The site shows, hides and redraws its controls on hover and tap; each time
+  // it does, the row is measured against them again.
+  let ctlWatch = null, ctlFor = null, ctlTimer = 0;
+  function watchControls(layer) {
+    const root = layer.closest('.player-controls-user, .player-controls-layers') || layer;
+    const host = root.parentElement || root;
+    if (ctlFor === host) return;
+    if (ctlWatch) ctlWatch.disconnect();
+    ctlFor = host;
+    ctlWatch = new MutationObserver(muts => {
+      if (muts.every(m => prow && (prow === m.target || prow.contains(m.target)))) return;
+      clearTimeout(ctlTimer);
+      ctlTimer = setTimeout(layoutRow, 30);
+    });
+    ctlWatch.observe(host, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'style', 'hidden'] });
+  }
   P.row = () => prow;
+  P.act = name => run(name);
+  P.isVr = () => isVrRoom();
   // Whether this room is in VR. The cam answer says so outright, but it may not
   // have come yet after a reload — and the site putting its own VR button on
   // the player is the same statement, made in the DOM.
@@ -4566,7 +5317,10 @@
     // the picture layer goes above her video but before the site's controls,
     // so its own buttons stay on top and keep working
     if (mountedIn !== host || !stage.isConnected) {
-      if (getComputedStyle(host).position === 'static') host.style.position = 'relative';
+      // (a zero-weight rule, see the stylesheet: an inline style set while the
+      // site's own stylesheet is still loading would override its positioning
+      // for good and push the player over the room bar)
+      host.dataset.sceHost = 'stage';
       placeStage(host);
       mountedIn = host;
     }
@@ -4627,8 +5381,15 @@
 // ---------- src/ui.js ----------
 (() => {
 // SC Enhancer — the interface. One shadow-root host holds everything we draw:
-// the dock pill, the side panel (Tokens / Giveaway / Media / Settings), and the
-// two full-screen views (model finder, DM media gallery). Site CSS can't leak in.
+// the panel (Tokens / Room / Record / Giveaway / Inbox / Settings) and the
+// full views (model finder, DM media gallery, performer income, conversation
+// cleaner, VR). Site CSS can't leak in. Nothing is drawn while all of it is
+// closed: the way in is the button inline.js puts in the site's own header.
+//
+// The look is the site's own: Inter, its dark greys (#2b2b2b drawer, #212121
+// nav bar), pill buttons and inputs, the green switch, the red underline on
+// the selected tab. From 768px down the panel and every view are full-screen
+// sheets with 40px controls.
 (() => {
   'use strict';
   const SCE = globalThis.SCE;
@@ -4645,7 +5406,7 @@
       else if (k in el && k !== 'list') { try { el[k] = v; } catch (e) { el.setAttribute(k, v); } }
       else el.setAttribute(k, v === true ? '' : v);
     }
-    for (const kid of kids.flat()) {
+    for (const kid of kids.flat(4)) {
       if (kid == null || kid === false) continue;
       el.append(kid.nodeType ? kid : document.createTextNode(String(kid)));
     }
@@ -4666,222 +5427,455 @@
   };
   const dur = s => (s || s === 0) ? `${Math.floor(s / 60)}:${String(Math.round(s % 60)).padStart(2, '0')}` : '';
 
+  // ---------- icons (built node by node: no markup strings) ----------
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+  const ICONS = {
+    close: [['path', { d: 'M4 4l8 8M12 4l-8 8' }]],
+    back: [['path', { d: 'M10 3.5 5.5 8l4.5 4.5' }]],
+    chev: [['path', { d: 'M6 3.5 10.5 8 6 12.5' }]],
+    tokens: [['ellipse', { cx: 8, cy: 4.8, rx: 5, ry: 2.2 }], ['path', { d: 'M3 4.8v3.1c0 1.2 2.2 2.2 5 2.2s5-1 5-2.2V4.8M3 7.9V11c0 1.2 2.2 2.2 5 2.2s5-1 5-2.2V7.9' }]],
+    room: [['path', { d: 'M1.5 8s2.4-4.2 6.5-4.2S14.5 8 14.5 8s-2.4 4.2-6.5 4.2S1.5 8 1.5 8Z' }], ['circle', { cx: 8, cy: 8, r: 2 }]],
+    rec: [['circle', { cx: 8, cy: 8, r: 6 }], ['circle', { cx: 8, cy: 8, r: 2.4, fill: 'currentColor', stroke: 'none' }]],
+    giveaway: [['rect', { x: 2.5, y: 6, width: 11, height: 3, rx: .5 }], ['path', { d: 'M3.5 9v4.5h9V9M8 6v7.5M8 6S6.8 2.6 5 3.2 5.8 6 8 6Zm0 0s1.2-3.4 3-2.8S10.2 6 8 6Z' }]],
+    media: [['rect', { x: 2, y: 3.5, width: 12, height: 9, rx: 1.5 }], ['path', { d: 'M2.5 4.5 8 8.8l5.5-4.3' }]],
+    settings: [['path', { d: 'M2 4.5h6.5M12.5 4.5H14M2 11.5h1.5M7.5 11.5H14' }], ['circle', { cx: 10.5, cy: 4.5, r: 1.8 }], ['circle', { cx: 5.5, cy: 11.5, r: 1.8 }]],
+    filter: [['path', { d: 'M2 4h12M4.5 8h7M6.5 12h3' }]],
+    play: [['path', { d: 'M5 3v10l8-5z', fill: 'currentColor', stroke: 'none' }]],
+    lock: [['rect', { x: 3.5, y: 7, width: 9, height: 6.5, rx: 1.5 }], ['path', { d: 'M5.5 7V5a2.5 2.5 0 0 1 5 0v2' }]],
+    dl: [['path', { d: 'M8 2.5v8M4.8 7.5 8 10.7l3.2-3.2M3 13.5h10' }]],
+    ext: [['path', { d: 'M9.5 2.5h4v4M13.5 2.5 8 8M11.5 9.5v3a1 1 0 0 1-1 1h-7a1 1 0 0 1-1-1v-7a1 1 0 0 1 1-1h3' }]],
+    info: [['circle', { cx: 8, cy: 8, r: 6 }], ['path', { d: 'M8 7.4v3.8M8 4.8v.3' }]],
+    chat: [['path', { d: 'M2.5 4A1.5 1.5 0 0 1 4 2.5h8A1.5 1.5 0 0 1 13.5 4v5a1.5 1.5 0 0 1-1.5 1.5H7L4 13v-2.5A1.5 1.5 0 0 1 2.5 9Z' }]],
+  };
+  function icon(name) {
+    const s = document.createElementNS(SVG_NS, 'svg');
+    s.setAttribute('viewBox', '0 0 16 16');
+    s.setAttribute('aria-hidden', 'true');
+    s.setAttribute('class', 'ic');
+    for (const [tag, attrs] of ICONS[name] || []) {
+      const n = document.createElementNS(SVG_NS, tag);
+      for (const k in attrs) n.setAttribute(k, attrs[k]);
+      s.append(n);
+    }
+    return s;
+  }
+  const closeBtn = (onclick, label) => h('button', { class: 'x', type: 'button', 'aria-label': label || 'Close', title: label || 'Close', onclick }, icon('close'));
+
   const CSS = `
     :host{all:initial}
     *{box-sizing:border-box}
     [hidden]{display:none!important}
-    .root{--bg:#121212;--surface:#1c1c1e;--raise:#272729;--line:#333336;--text:#f2f2f2;--dim:#9a9a9f;
-      --accent:#e0263c;--accent-ink:#fff;--good:#5fd08a;--bad:#ff7070;--r:12px;
-      font:14px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:var(--text);
-      font-variant-numeric:tabular-nums}
-    button,input,select{font:inherit;color:inherit}
-    button{cursor:pointer}
-    :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+    .root{--bg:#2b2b2b;--page:#303133;--bar:#212121;--plate:rgba(248,248,248,.05);--raise:#3e3f42;--ctl:#5b5b5b;--ctl-h:#6c6c6c;
+      --well:#000;--line:rgba(255,255,255,.08);--text:#f8f8f8;--dim:rgba(248,248,248,.6);--faint:rgba(248,248,248,.33);
+      --accent:#a2252d;--accent-line:#c22934;--accent-h:#af262f;--good:#79943d;--good-h:#61922f;--good-ink:#97c02e;
+      --gold:#feb601;--warn:#e9a63b;--bad:#de5b64;--surface:var(--plate);--r:12px;--tap:32px;--top:0px;
+      font:13px/18px Inter,"Helvetica Neue",Roboto,Arial,Helvetica,sans-serif;color:var(--text);
+      font-variant-numeric:tabular-nums;-webkit-font-smoothing:antialiased;-webkit-text-size-adjust:100%;text-size-adjust:100%}
+    button,input,select{font:inherit;color:inherit;margin:0}
+    button{cursor:pointer;touch-action:manipulation;-webkit-tap-highlight-color:transparent}
+    a{color:inherit}
+    :focus-visible{outline:2px solid rgba(255,255,255,.7);outline-offset:1px}
+    .ic{width:16px;height:16px;flex:none;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round;display:block}
+    ::-webkit-scrollbar{width:8px;height:8px}
+    ::-webkit-scrollbar-thumb{background:rgba(255,255,255,.14);border-radius:4px}
+    ::-webkit-scrollbar-track{background:transparent}
 
-    .dock{position:fixed;bottom:16px;z-index:2147483600;display:flex;align-items:center;gap:8px;
-      height:36px;padding:0 14px 0 10px;border-radius:18px;border:1px solid var(--line);
-      background:var(--bg);box-shadow:0 6px 24px rgba(0,0,0,.45);white-space:nowrap}
-    .dock.right{right:16px}.dock.left{left:16px}
-    .dock:hover{border-color:var(--accent)}
-    .coin{width:16px;height:16px;border-radius:50%;background:var(--accent);
-      box-shadow:inset 0 0 0 3px rgba(0,0,0,.18);flex:none}
-    .dock b{font-weight:650}
-    .dock .spent{color:var(--dim);font-size:12px}
-    .dock .flag{width:8px;height:8px;border-radius:50%;background:var(--good)}
+    /* ----- the panel: docked under the site header; a full-screen sheet on phones ----- */
+    .sheet{position:fixed;top:var(--top);bottom:0;width:420px;max-width:100vw;z-index:2147483601;display:flex;flex-direction:column;
+      background:var(--bg);box-shadow:0 0 30px rgba(0,0,0,.5);overflow:hidden}
+    .sheet.right{right:0;border-left:1px solid var(--line)}
+    .sheet.left{left:0;border-right:1px solid var(--line)}
+    .hd{flex:none;display:flex;align-items:center;gap:8px;min-height:48px;padding:6px 8px 6px 16px;background:var(--bar)}
+    .hd h1,.tools h1{margin:0;font-size:16px;line-height:24px;font-weight:700;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .hd h1{flex:1}
+    .tabs{flex:none;display:grid;grid-auto-flow:column;grid-auto-columns:1fr;background:var(--bar);box-shadow:inset 0 -2px rgba(255,255,255,.04)}
+    .tabs button{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;height:52px;min-width:0;padding:0 2px;
+      border:0;background:transparent;color:rgba(255,255,255,.5);font-size:11px;line-height:14px;transition:color .12s}
+    .tabs button span{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .tabs button:hover{color:#fff}
+    .tabs button.on{color:#fff;box-shadow:inset 0 -2px var(--accent-line)}
+    .tabs button .ic{width:18px;height:18px}
+    .tabs button.flag .ic{color:var(--good-ink)}
+    .body{flex:1;min-height:0;overflow-x:hidden;overflow-y:auto;overscroll-behavior:contain;padding:14px 12px 28px;display:flex;flex-direction:column;gap:18px}
+    .body>*{flex:none;min-width:0}
 
-    .panel{position:fixed;top:12px;bottom:12px;width:min(390px,calc(100vw - 24px));z-index:2147483601;
-      display:flex;flex-direction:column;background:var(--bg);border:1px solid var(--line);
-      border-radius:16px;box-shadow:0 16px 60px rgba(0,0,0,.6);overflow:hidden}
-    .panel.right{right:12px}.panel.left{left:12px}
-    .head{display:flex;align-items:center;gap:10px;padding:14px 14px 10px 16px}
-    .head h1{margin:0;font-size:15px;font-weight:650;flex:1;letter-spacing:.01em}
-    .x{width:30px;height:30px;border-radius:8px;border:0;background:transparent;color:var(--dim);font-size:16px}
-    .x:hover{background:var(--raise);color:var(--text)}
-    .tabs{display:flex;gap:4px;padding:0 12px 10px;border-bottom:1px solid var(--line)}
-    .field.grow{flex:1;min-width:0}
-    .btn.grow{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-    .tabs button{flex:1;padding:7px 2px;font-size:12.5px;border:0;border-radius:8px;background:transparent;color:var(--dim);font-weight:550}
-    .tabs button:hover{color:var(--text)}
-    .tabs button.on{background:var(--raise);color:var(--text)}
-    .body{flex:1;overflow:auto;padding:14px 16px 20px;display:flex;flex-direction:column;gap:16px}
-
-    .stats{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px}
-    .stat{background:var(--surface);border:1px solid var(--line);border-radius:var(--r);padding:10px 12px;min-width:0}
-    .stat .l{font-size:11.5px;color:var(--dim)}
-    .stat .v{font-size:19px;font-weight:650;margin-top:2px;overflow-wrap:anywhere}
-    .stat .s{font-size:11.5px;color:var(--dim)}
-    .stat.hero .v{color:var(--accent)}
-    h2{margin:0 0 8px;font-size:12px;font-weight:600;color:var(--dim);text-transform:none}
-    .card{background:var(--surface);border:1px solid var(--line);border-radius:var(--r);padding:12px}
-    .row{display:flex;align-items:center;gap:10px;min-height:30px}
+    /* ----- pieces ----- */
+    h2{margin:0 4px 8px;font-size:12px;line-height:16px;font-weight:600;color:var(--dim)}
+    .card{background:var(--plate);border-radius:var(--r);padding:12px;min-width:0}
+    .card.list{padding:4px 12px}
+    .card.flush{padding:0;overflow:hidden}
+    .card+.card{margin-top:8px}
+    .stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+    .stats.four{grid-template-columns:repeat(4,minmax(0,1fr))}
+    .stats.in{margin-top:12px;padding-top:12px;border-top:1px solid var(--line)}
+    .stat{background:var(--plate);border-radius:var(--r);padding:10px 12px;min-width:0}
+    .stat .l{font-size:11px;line-height:14px;color:var(--dim)}
+    .stat .v{font-size:18px;line-height:24px;font-weight:700;margin-top:2px;overflow-wrap:anywhere}
+    .stat .s{font-size:11px;line-height:14px;color:var(--dim)}
+    .stat.hero .v{color:var(--gold)}
+    .row{display:flex;align-items:center;gap:10px;min-height:36px;min-width:0}
+    .row.rwrap{flex-wrap:wrap;padding:6px 0}
     .row .grow{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-    .row .num{font-weight:600}
+    .row .num{font-weight:600;white-space:nowrap}
     .row .sub{color:var(--dim);font-size:12px}
-    .cut{color:var(--good);font-weight:600;font-size:12.5px;white-space:nowrap}
-    .btn.small{height:26px;padding:0 8px;font-size:12px}
+    .row>.sub{white-space:nowrap;flex:none}
+    .row a{display:inline-flex;align-items:center;min-height:var(--tap);text-decoration:none}
+    .row a:hover{text-decoration:underline}
+    .stack{display:flex;flex-direction:column;min-width:0}
+    .stack>*{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .acts{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+    .row.rwrap>.acts{flex:1 1 100%}
+    .row.rwrap>.acts.fit{flex:0 1 auto}
+    .row>.lbl{flex:1 0 auto}
+    .row>.pill{flex:0 1 auto;min-width:0}
+    .tick{display:inline-flex;align-items:center;justify-content:center;width:var(--tap);height:var(--tap);flex:none;cursor:pointer}
+    input[type=radio],input[type=checkbox]{width:18px;height:18px;margin:0;accent-color:var(--good);cursor:pointer;flex:none}
+    input[type=range]{accent-color:var(--good);height:var(--tap);cursor:pointer;min-width:0}
+    .cut{color:var(--good-ink);font-weight:600;font-size:12px;white-space:nowrap}
     .list>.row+.row{border-top:1px solid var(--line)}
     .muted{color:var(--dim)}
-    .small{font-size:12px}
-    .between{display:flex;align-items:center;justify-content:space-between;gap:10px}
-    .btn{height:32px;padding:0 12px;border-radius:8px;border:1px solid var(--line);background:var(--raise);font-weight:550}
-    .btn:hover{border-color:#444b59}
-    .btn.primary{background:var(--accent);border-color:var(--accent);color:var(--accent-ink)}
-    .btn.primary:hover{filter:brightness(1.07)}
-    .btn.quiet{background:transparent}
-    .btn:disabled{opacity:.45;cursor:default}
-    .btn.on{border-color:var(--accent);color:var(--accent)}
-    .bar{height:6px;border-radius:3px;background:var(--raise);overflow:hidden;flex:1}
-    .bar i{display:block;height:100%;background:var(--accent);border-radius:3px}
-    .pill{display:inline-block;padding:1px 8px;border-radius:10px;font-size:11.5px;font-weight:600;background:var(--raise);color:var(--dim)}
-    .pill.good{background:rgba(95,208,138,.14);color:var(--good)}
-    .pill.warn{background:rgba(242,182,60,.14);color:var(--accent)}
-    .pill.bad{background:rgba(255,112,112,.14);color:var(--bad)}
+    .small{font-size:12px;line-height:16px}
+    .note{color:var(--dim);font-size:12px;line-height:16px;margin:8px 4px 0}
+    .note.in{margin:0;padding:10px 12px;border-top:1px solid var(--line)}
+    .note.bad{color:var(--bad)}
+    .between{display:flex;align-items:center;justify-content:space-between;gap:10px;min-width:0}
+    .between>h2{margin-bottom:0;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .between+.card{margin-top:8px}
+    .btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;height:var(--tap);padding:0 14px;border-radius:2rem;border:1px solid transparent;
+      background:var(--ctl);color:#f1f1f1;font-weight:500;white-space:nowrap;max-width:100%;overflow:hidden;text-overflow:ellipsis;transition:background .09s,border-color .09s;flex:none}
+    .btn:hover{background:var(--ctl-h)}
+    .btn.primary{background:var(--good);color:#f8f8f8}
+    .btn.primary:hover{background:var(--good-h)}
+    .btn.danger{background:var(--accent);color:#fff}
+    .btn.danger:hover{background:var(--accent-h)}
+    .btn.quiet{background:transparent;border-color:rgba(248,248,248,.22)}
+    .btn.quiet:hover{background:rgba(255,255,255,.08)}
+    .btn:disabled{opacity:.33;cursor:default;pointer-events:none}
+    .btn.on{background:rgba(121,148,61,.24);border-color:var(--good);color:#fff}
+    .btn.small{height:28px;padding:0 10px;font-size:12px}
+    .btn.grow{flex:1;min-width:0}
+    .btn.link{background:transparent;border-color:transparent;height:auto;min-height:var(--tap);padding:4px 8px;justify-content:flex-start;text-align:left}
+    .btn.link:hover{background:rgba(255,255,255,.06)}
+    .btn b{font-weight:700;color:var(--good-ink)}
+    .x{display:inline-flex;align-items:center;justify-content:center;width:var(--tap);height:var(--tap);flex:none;border-radius:50%;border:0;padding:0;
+      background:transparent;color:rgba(255,255,255,.5);font-size:14px}
+    .x:hover{background:rgba(255,255,255,.08);color:#fff}
+    .x:disabled{opacity:.33;pointer-events:none}
+    .hd .x,.tools .x{width:40px;height:40px}
+    .field{height:var(--tap);padding:0 14px;border-radius:20px;border:1px solid var(--well);background:var(--well);color:var(--text);min-width:0;transition:border-color .12s,box-shadow .12s;outline:0}
+    .field::placeholder{color:var(--faint)}
+    .field:focus{border-color:rgba(255,255,255,.3);box-shadow:0 0 5px rgba(255,255,255,.25)}
+    .field:disabled{opacity:.33}
+    .field.grow{flex:1;min-width:0}
+    .field.num{width:84px;flex:none;text-align:right;padding:0 12px}
+    select.field{appearance:none;-webkit-appearance:none;padding-right:30px;cursor:pointer;text-overflow:ellipsis;
+      background-image:linear-gradient(45deg,transparent 50%,rgba(248,248,248,.6) 50%),linear-gradient(135deg,rgba(248,248,248,.6) 50%,transparent 50%);
+      background-position:calc(100% - 17px) 50%,calc(100% - 12px) 50%;background-size:5px 5px;background-repeat:no-repeat}
+    select.field option{background:#2b2b2b;color:#f8f8f8}
+    .seg{display:inline-flex;flex:none;max-width:100%;padding:2px;border-radius:2rem;background:var(--well)}
+    .seg button{height:calc(var(--tap) - 4px);padding:0 12px;border:0;border-radius:2rem;background:transparent;color:var(--dim);font-weight:500;white-space:nowrap}
+    .seg button:hover{color:#fff}
+    .seg button.on{background:var(--ctl);color:#fff}
+    .chip{display:inline-flex;align-items:center;gap:6px;height:var(--tap);padding:0 12px;border-radius:2rem;border:1px solid rgba(248,248,248,.22);
+      background:transparent;color:var(--dim);font-weight:500;white-space:nowrap;flex:none}
+    .chip:hover{color:#fff}
+    .chip.on{background:var(--ctl);border-color:var(--ctl);color:#fff}
+    .chip b{font-weight:600;color:var(--text)}
+    .bar{height:6px;border-radius:3px;background:rgba(255,255,255,.1);overflow:hidden;flex:1;min-width:24px}
+    .bar i{display:block;height:100%;background:var(--good);border-radius:3px}
+    .pill{display:inline-block;flex:none;padding:1px 6px;border-radius:4px;font-size:11px;line-height:16px;font-weight:500;background:rgba(255,255,255,.1);color:var(--dim);white-space:nowrap;
+      max-width:100%;overflow:hidden;text-overflow:ellipsis;vertical-align:middle}
+    .pill.good{background:rgba(121,148,61,.25);color:var(--good-ink)}
+    .pill.warn{background:rgba(254,182,1,.16);color:var(--gold)}
+    .pill.bad{background:rgba(222,91,100,.18);color:var(--bad)}
+    .empty{grid-column:1/-1;display:flex;flex-direction:column;align-items:center;gap:6px;text-align:center;color:var(--dim);padding:40px 20px}
+    .empty b{color:var(--text);font-size:14px;font-weight:600}
+    .empty .btn{margin-top:8px}
+    .spin{width:18px;height:18px;border-radius:50%;border:2px solid rgba(255,255,255,.18);border-top-color:#f8f8f8;animation:sce-spin .8s linear infinite;flex:none}
+    @keyframes sce-spin{to{transform:rotate(360deg)}}
+    .busy{display:flex;align-items:center;gap:10px;color:var(--dim)}
 
-    .opt{display:flex;gap:12px;align-items:flex-start;padding:10px 0}
-    .opt+.opt{border-top:1px solid var(--line)}
-    .opt .t{flex:1}
-    .opt .t div{font-weight:550}
-    .opt .t span{display:block;color:var(--dim);font-size:12px;margin-top:1px}
-    .sw{position:relative;width:38px;height:22px;flex:none;border-radius:11px;border:0;background:#3a404c;margin-top:2px;padding:0}
-    .sw::after{content:"";position:absolute;top:3px;left:3px;width:16px;height:16px;border-radius:50%;background:#fff;transition:transform .12s}
-    .sw[aria-checked="true"]{background:var(--accent)}
-    .sw[aria-checked="true"]::after{transform:translateX(16px)}
-    @media (prefers-reduced-motion:reduce){.sw::after{transition:none}}
-    .field{height:32px;padding:0 10px;border-radius:16px;border:1px solid var(--line);background:var(--surface);min-width:0}
-    .tools .field,.tools .btn,.tools .chip{border-radius:16px}
-    .tools .btn.on,.tools .chip.on{background:rgba(224,38,60,.18);border-color:var(--accent);color:#fff}
-    .tools .x{border-radius:50%}
-    .agebar{display:inline-flex;gap:4px;align-items:center}
-    .agebar .chip{height:30px;padding:0 10px}
-    .field::placeholder{color:#737b89}
-    select.field{padding-right:4px}
+    /* ----- settings rows: the site's menu rows, a whole row is the target ----- */
+    .opt{display:flex;gap:12px;align-items:center;min-height:44px;padding:8px 12px;min-width:0;width:100%;border:0;background:transparent;text-align:left}
+    .opt+.opt,.opt+.note.in,.note.in+.opt{border-top:1px solid var(--line)}
+    .opt.tap{cursor:pointer}
+    .opt.tap:hover{background:rgba(255,255,255,.04)}
+    .opt.wraps{flex-wrap:wrap}
+    .opt .t{flex:1 1 150px;min-width:0}
+    .opt .t div{font-weight:500;overflow-wrap:anywhere}
+    .opt .t span{display:block;color:var(--dim);font-size:11px;line-height:14px;margin-top:1px;overflow-wrap:anywhere}
+    .opt>.ic{color:var(--dim)}
+    .opt.off{opacity:.45}
+    .sw{position:relative;width:44px;height:24px;flex:none;border-radius:12px;border:0;background:var(--ctl);padding:0;transition:background .36s ease-in-out}
+    .sw::after{content:"";position:absolute;top:4px;left:4px;width:16px;height:16px;border-radius:50%;background:#f8f8f8;transition:transform .36s ease-in-out}
+    .sw::before{content:"";position:absolute;inset:-10px -4px}
+    .sw[aria-checked="true"]{background:var(--good)}
+    .sw[aria-checked="true"]::after{transform:translateX(20px)}
+    .sw:disabled{opacity:.4;cursor:default}
+    .crumb{display:flex;align-items:center;gap:4px;margin:-4px 0 -6px -4px}
+    .crumb h1{margin:0;font-size:15px;line-height:20px;font-weight:700}
+    .keys{display:grid;grid-template-columns:auto 1fr;gap:6px 12px;padding:12px;align-items:center}
+    .keys kbd{font:inherit;font-size:11px;padding:2px 6px;border-radius:4px;background:rgba(255,255,255,.1);white-space:nowrap}
+    .logrow{display:flex;gap:8px;justify-content:space-between;flex-wrap:wrap;padding:6px 12px;font-size:12px;line-height:16px;border-top:1px solid var(--line)}
+    .logrow span:first-child{color:var(--dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;flex:1 1 120px}
+    .logrow span:last-child{color:var(--faint)}
+    .perf.inpanel{padding:0;gap:0;overflow:visible;flex:none}
 
-    .full{position:fixed;inset:0;z-index:2147483602;background:var(--bg);display:flex;flex-direction:column;overflow:hidden}
-    .tools{flex:none}.status{flex:none}
-    .body{min-height:0;overscroll-behavior:contain}
-    .tools{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:12px 16px;border-bottom:1px solid var(--line)}
-    .tools h1{margin:0 8px 0 0;font-size:15px;font-weight:650}
+    /* ----- full views: under the site header on a desktop, the whole screen on a phone ----- */
+    .full{position:fixed;top:var(--top);left:0;right:0;bottom:0;z-index:2147483602;background:var(--page);display:flex;flex-direction:column;overflow:hidden}
+    .full>.body{padding:16px 12px 40px}
+    .full>.body>*{width:100%;max-width:760px;margin-left:auto;margin-right:auto}
+    .tools{flex:none;display:flex;flex-wrap:wrap;gap:8px;align-items:center;min-height:52px;padding:6px 8px 6px 16px;background:var(--bar)}
     .tools .sp{flex:1}
-    .seg{display:flex;border:1px solid var(--line);border-radius:8px;overflow:hidden}
-    .seg button{height:30px;padding:0 12px;border:0;background:transparent;color:var(--dim);font-weight:550}
-    .seg button.on{background:var(--raise);color:var(--text)}
-    .status{padding:8px 16px;color:var(--dim);font-size:12.5px;border-bottom:1px solid var(--line)}
-    .grid{flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;display:grid;gap:10px;padding:16px;align-content:start;
-      grid-auto-rows:max-content;
-      grid-template-columns:repeat(auto-fill,minmax(170px,1fr))}
-    .empty{grid-column:1/-1;text-align:center;color:var(--dim);padding:56px 16px}
-    .tile{position:relative;display:block;border-radius:10px;overflow:hidden;background:var(--surface);
-      border:1px solid var(--line);color:inherit;text-decoration:none;padding:0;text-align:left}
-    .tile:hover{border-color:var(--accent)}
-    .root.blur .tile img,.root.blur .stage img,.root.blur .stage video{filter:blur(22px)}
-    .root.blur.peek .tile:hover img,.root.blur.peek .stage img:hover,.root.blur.peek .stage video:hover{filter:none}
-    .tile .shot{position:relative;display:block;width:100%;aspect-ratio:4/3;background:#07080a;overflow:hidden}
-    .tile .shot img,.tile .shot video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;display:block;background:var(--surface)}
+    .tools .search{flex:1 1 180px;max-width:320px}
+    .filters{flex:none;display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px;align-items:center;padding:10px 12px;background:var(--bar);
+      border-top:1px solid var(--line);max-height:50vh;overflow-y:auto;overscroll-behavior:contain}
+    .filters>.field,.filters>.btn,.filters>.chip{width:100%}
+    .filters.line{display:flex;flex-wrap:wrap}
+    .filters.line>.field{width:auto;flex:1 1 150px;max-width:260px}
+    .filters.line>.chip,.filters.line>.btn{width:auto}
+    .agebar{grid-column:1/-1;display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+    .status{flex:none;padding:6px 16px;color:var(--dim);font-size:12px;line-height:16px;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
+    .grid{flex:1;min-height:0;overflow-x:hidden;overflow-y:auto;overscroll-behavior:contain;display:grid;gap:8px;padding:12px;align-content:start;
+      grid-auto-rows:max-content;grid-template-columns:repeat(auto-fill,minmax(170px,1fr))}
+    .tile{position:relative;display:block;border-radius:8px;overflow:hidden;background:var(--raise);color:inherit;text-decoration:none;padding:0;text-align:left;min-width:0}
+    .tile:hover{box-shadow:0 0 0 2px var(--accent-line)}
+    .root.blur .tile img,.root.blur .gt img,.root.blur .gt video,.root.blur .stage img,.root.blur .stage video{filter:blur(22px)}
+    .root.blur.peek .tile:hover img,.root.blur.peek .gt:hover img,.root.blur.peek .gt:hover video,.root.blur.peek .stage img:hover,.root.blur.peek .stage video:hover{filter:none}
+    .tile .shot{position:relative;display:block;width:100%;aspect-ratio:4/3;background:#111;overflow:hidden}
+    .tile .shot img,.tile .shot video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;display:block;background:#111}
     .tile .shot video{opacity:0;transition:opacity .25s}
     .tile.live .shot video{opacity:1}
-    .tag.recing{background:#e5484d;color:#fff;animation:sce-rec-glow 1.4s ease-in-out infinite}
-    .tag.recadded{background:#3a3f4a;color:#d9dce3;border:1px solid #5b6270}
-    @keyframes sce-rec-glow{0%,100%{box-shadow:0 0 0 0 rgba(229,72,77,.6)}50%{box-shadow:0 0 0 4px rgba(229,72,77,0)}}
-    .tile.live::before{content:"LIVE";position:absolute;right:8px;top:8px;z-index:2;padding:1px 6px;border-radius:5px;
-      font-size:10px;font-weight:800;background:#e5484d;color:#fff;letter-spacing:.04em}
-    .gal{flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;padding:0 20px 40px}
-    .gal-day{position:sticky;top:0;z-index:2;margin:0 -20px;padding:14px 20px 8px;background:linear-gradient(var(--bg) 70%,transparent);
-      font-size:13px;font-weight:600;color:var(--dim);display:flex;gap:10px;align-items:baseline}
-    .gal-day b{color:var(--text);font-size:15px}
-    .gal-grid{display:grid;gap:8px;grid-template-columns:repeat(auto-fill,minmax(var(--tile,220px),1fr));grid-auto-flow:dense;grid-auto-rows:max-content}
-    .gt{position:relative;display:block;border:0;padding:0;border-radius:12px;overflow:hidden;background:var(--surface);
-      color:inherit;text-align:left;cursor:pointer;aspect-ratio:3/4;transform:translateZ(0)}
-    .gt.wide{grid-column:span 2;aspect-ratio:3/2}
-    .gt img,.gt video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;display:block;background:var(--surface)}
+    .tile.live::before{content:"LIVE";position:absolute;right:6px;top:6px;z-index:2;padding:1px 5px;border-radius:4px;
+      font-size:10px;line-height:14px;font-weight:700;background:var(--accent-line);color:#fff;letter-spacing:.04em}
+    .tile .cap{padding:6px 8px 8px}
+    .tile .name{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .tile .meta{color:var(--dim);font-size:11px;line-height:14px;display:flex;justify-content:space-between;gap:6px;min-width:0}
+    .tile .meta span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+    .tile .meta.hit{color:var(--gold)}
+    .tile .tags{position:absolute;top:6px;left:6px;right:44px;display:flex;gap:4px;flex-wrap:wrap}
+    .tag{padding:1px 5px;border-radius:4px;font-size:10px;line-height:14px;font-weight:700;background:rgba(0,0,0,.7);color:#fff;letter-spacing:.02em}
+    .tag.new{background:var(--gold);color:#583b0b}
+    .tag.fav{background:var(--accent-line)}
+    .tag.off{background:#5b5b5b}
+    .tag.recing{background:var(--accent-line);color:#fff;animation:sce-rec-glow 1.4s ease-in-out infinite}
+    .tag.recadded{background:#3e3f42;color:#d9dce3;box-shadow:inset 0 0 0 1px #6c6c6c}
+    @keyframes sce-rec-glow{0%,100%{box-shadow:0 0 0 0 rgba(194,41,52,.6)}50%{box-shadow:0 0 0 4px rgba(194,41,52,0)}}
+
+    /* ----- gallery ----- */
+    /* the filter bar: kinds with their counts, then who / order / grouping */
+    .galf{flex:none;display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:8px 12px;background:var(--bar);border-top:1px solid var(--line)}
+    .galf .kinds{display:flex;flex-wrap:wrap;gap:6px;min-width:0}
+    .galf .more{display:contents}
+    .galf .morebtn{display:none}
+    .galf select.field{flex:0 1 168px}
+    .galf input.field{flex:1 1 150px;max-width:240px}
+    /* the grid: rows that fill the width, every tile in its own proportions.
+       Only the rows near the screen exist; the canvas keeps the full height. */
+    .gal{flex:1;min-height:0;overflow-x:hidden;overflow-y:auto;overscroll-behavior:contain;position:relative}
+    .gal-canvas{position:relative;width:100%;overflow:hidden}
+    .gal-row{position:absolute;display:flex}
+    .gal-day{position:absolute;left:0;right:0;display:flex;gap:10px;align-items:baseline;padding:16px 16px 0;
+      font-size:12px;font-weight:600;color:var(--dim);white-space:nowrap;overflow:hidden}
+    .gal-day b{color:var(--text);font-size:14px;overflow:hidden;text-overflow:ellipsis;min-width:0}
+    .gal-foot{position:absolute;left:0;right:0;display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:10px;
+      padding:0 16px;color:var(--dim);font-size:12px;line-height:16px;text-align:center}
+    .gal>.empty{position:absolute;left:0;right:0;top:0}
+    .gt{position:relative;display:block;border:0;padding:0;border-radius:6px;overflow:hidden;background:var(--raise);
+      color:inherit;text-align:left;cursor:pointer;height:100%;min-width:0}
+    .gt img,.gt video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;display:block}
+    .gt img{opacity:0;transition:opacity .18s}
+    .gt img.in{opacity:1}
+    .gt.locked img{filter:blur(12px) brightness(.55);transform:scale(1.2)}
+    .gt::after{content:"";position:absolute;inset:0;border-radius:inherit;pointer-events:none}
+    .gt:hover::after,.gt:focus-visible::after{box-shadow:inset 0 0 0 2px var(--accent-line)}
+    .gt:focus-visible{outline:0}
     /* nothing to show: say so, never leave a black hole in the grid */
-    .vrfull .vrstage{flex:1;min-height:0;position:relative;background:#06070a}
-    .vrstage .vrvid,.vrstage .vrcanvas{position:absolute;inset:0;width:100%;height:100%;display:block}
-    .vrstage .vrvid{object-fit:contain;background:#06070a}
-    .vrstage .vrcanvas{cursor:grab;touch-action:none}
-    .vrstage .vrcanvas:active{cursor:grabbing}
     .ph{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;padding:10px;text-align:center;
-      background:repeating-linear-gradient(135deg,var(--surface),var(--surface) 10px,var(--raise) 10px,var(--raise) 20px);
+      background:repeating-linear-gradient(135deg,#333,#333 10px,#3e3f42 10px,#3e3f42 20px);
       color:var(--dim);font-size:12px;font-weight:600;overflow:hidden}
     .ph span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%}
     .gt video{opacity:0;transition:opacity .2s}
     .gt.playing video{opacity:1}
-    .gt::after{content:"";position:absolute;inset:0;box-shadow:inset 0 0 0 1px rgba(255,255,255,.06);border-radius:12px;pointer-events:none}
-    .gt:hover::after,.gt:focus-visible::after{box-shadow:inset 0 0 0 2px var(--accent)}
-    .gt .top{position:absolute;top:8px;left:8px;right:8px;display:flex;justify-content:space-between;gap:6px;pointer-events:none}
-    .gt .bot{position:absolute;left:0;right:0;bottom:0;padding:26px 10px 9px;display:flex;justify-content:space-between;align-items:end;gap:8px;
-      font-size:12px;background:linear-gradient(transparent,rgba(0,0,0,.82));pointer-events:none}
+    .gt .top{position:absolute;top:5px;left:5px;right:5px;display:flex;justify-content:space-between;gap:4px;pointer-events:none;overflow:hidden}
+    .gt .top .tag{display:inline-flex;align-items:center;gap:3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+    .gt .top .tag .ic{width:10px;height:10px}
+    .gt .top .tag.paid{color:var(--gold)}
+    .gt .bot{position:absolute;left:0;right:0;bottom:0;padding:22px 7px 6px;display:flex;justify-content:space-between;align-items:end;gap:8px;
+      font-size:11px;line-height:14px;background:linear-gradient(transparent,rgba(0,0,0,.8));pointer-events:none}
     .gt .ttl{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
-    .gt .tm{color:#cfd3db;white-space:nowrap}
-    .gt .play{position:absolute;top:50%;left:50%;width:46px;height:46px;margin:-23px 0 0 -23px;border-radius:50%;
-      background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;pointer-events:none;
-      backdrop-filter:blur(4px);transition:transform .15s,opacity .15s}
-    .gt .play svg{width:18px;height:18px;fill:#fff;margin-left:3px}
-    .gt:hover .play{transform:scale(1.08)}
-    .gt.playing .play{opacity:0}
-    .gt .lock{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;pointer-events:none}
-    .gt .lock span{padding:5px 10px;border-radius:8px;background:rgba(0,0,0,.6);font-size:12px;font-weight:600}
-    .gal-empty{text-align:center;color:var(--dim);padding:80px 16px}
-    .chip{display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 12px;border-radius:15px;border:1px solid var(--line);
-      background:transparent;color:var(--dim);font-weight:550;font-size:13px}
-    .chip.on{background:var(--raise);color:var(--text);border-color:#454c5a}
-    .chip b{font-weight:600;color:var(--text)}
-    .chip.on b{color:var(--accent)}
-    .size{display:flex;align-items:center;gap:8px;color:var(--dim);font-size:12px}
-    .size input{width:90px}
-    .lb .side{position:absolute;right:0;top:0;bottom:0;width:300px;padding:70px 20px 20px;background:rgba(10,11,14,.9);
-      border-left:1px solid var(--line);overflow:auto;display:none}
-    .lb.info .side{display:block}
-    .lb.info .stage{padding-right:356px}
-    .kv{display:flex;justify-content:space-between;gap:12px;padding:7px 0;border-bottom:1px solid var(--line);font-size:13px}
-    .kv span:first-child{color:var(--dim)}
-    .strip{position:absolute;left:0;right:0;bottom:0;display:flex;gap:6px;padding:10px 16px;overflow-x:auto;
-      background:linear-gradient(transparent,rgba(0,0,0,.8));scrollbar-width:none}
-    .lb.info .strip{right:300px}
-    .strip button{flex:none;width:54px;height:72px;border-radius:6px;border:2px solid transparent;padding:0;overflow:hidden;background:#000;opacity:.55}
-    .strip button img{width:100%;height:100%;object-fit:cover;display:block}
-    .strip button.cur{border-color:var(--accent);opacity:1}
-    .strip button:hover{opacity:1}
-    @media (prefers-reduced-motion:reduce){.gt video,.gt .play{transition:none}}
-    .tile .cap{padding:7px 9px 8px}
-    .tile .name{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-    .tile .meta{color:var(--dim);font-size:12px;display:flex;justify-content:space-between;gap:6px}
-    .tags{position:absolute;top:6px;left:6px;display:flex;gap:4px;flex-wrap:wrap}
-    .tag{padding:1px 6px;border-radius:5px;font-size:11px;font-weight:650;background:rgba(0,0,0,.72);color:#fff}
-    .tag.new{background:#f2b63c;color:#1b1403}
-    .tag.fav{background:#e2557d}
-    .more{grid-column:1/-1;justify-self:center;margin:8px 0 24px}
-    .overlaycap{position:absolute;left:0;right:0;bottom:0;padding:18px 9px 7px;font-size:12px;
-      display:flex;justify-content:space-between;gap:6px;background:linear-gradient(transparent,rgba(0,0,0,.85))}
+    .gt .tm{color:#d1d1d1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;flex:none;max-width:100%}
+    .gt .lock{position:absolute;inset:0;display:flex;flex-direction:column;gap:4px;align-items:center;justify-content:center;pointer-events:none;
+      font-size:11px;line-height:14px;font-weight:600;color:#fff;text-align:center;padding:4px;overflow:hidden}
+    .gt .lock i{display:flex;align-items:center;justify-content:center;width:34px;height:34px;border-radius:50%;background:rgba(0,0,0,.55);flex:none}
+    .gt .lock b{color:var(--gold);font-weight:700;white-space:nowrap}
+    .size{display:flex;align-items:center;gap:8px;color:var(--dim);font-size:12px;flex:none}
+    .size input{width:110px}
 
-    .lb{position:fixed;inset:0;z-index:2147483603;background:rgba(5,6,8,.94);display:flex;flex-direction:column}
-    .lb .tools{border:0}
-    .stage{flex:1;min-height:0;display:flex;align-items:center;justify-content:center;padding:0 56px 100px;position:relative}
-    .stage video,.stage img{max-width:100%;max-height:100%;border-radius:8px;background:#000}
-    .stage .msg{max-width:460px;text-align:center;color:var(--dim)}
-    .nav{position:absolute;top:50%;transform:translateY(-50%);width:40px;height:64px;border-radius:10px;
-      border:1px solid var(--line);background:var(--surface);font-size:20px}
+    /* ----- viewer ----- */
+    /* the whole screen: bar, picture, filmstrip. --fade follows a pull-down-to-close */
+    .lb{position:fixed;inset:0;z-index:2147483603;background:rgba(0,0,0,var(--fade,1));display:flex;flex-direction:column;overflow:hidden;
+      overscroll-behavior:contain;outline:0;user-select:none;-webkit-user-select:none}
+    .lb .tools{flex-wrap:nowrap;gap:4px;z-index:3}
+    .lb .tools .who{flex:1;min-width:0;display:flex;flex-direction:column;margin-right:4px}
+    .lb .tools h1{font-size:15px;line-height:20px}
+    .lb .tools .small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .lb-acts{display:flex;flex:none;align-items:center}
+    .ib{display:inline-flex;align-items:center;justify-content:center;width:40px;height:40px;flex:none;border-radius:50%;border:0;padding:0;
+      background:transparent;color:rgba(255,255,255,.75)}
+    .ib:hover{background:rgba(255,255,255,.1);color:#fff}
+    .ib.on{background:rgba(121,148,61,.3);color:#fff}
+    .ib:disabled{opacity:.33;pointer-events:none}
+    .ib .ic{width:18px;height:18px}
+    .ib .spin{width:16px;height:16px}
+    .lb-mid{flex:1;min-height:0;display:flex;position:relative}
+    .stage{flex:1;min-width:0;min-height:0;position:relative;overflow:hidden;touch-action:none}
+    .slide{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;will-change:transform}
+    .slide.snap{transition:transform .2s ease-out}
+    .stage .pic{width:100%;height:100%;object-fit:contain;display:block;cursor:zoom-in;-webkit-user-drag:none;transform-origin:50% 50%}
+    .stage .pic.zoomed{cursor:grab}
+    .stage .pic.ease{transition:transform .2s ease-out}
+    .stage video{max-width:100%;max-height:100%;width:100%;height:100%;object-fit:contain;display:block;background:#000;outline:0}
+    .stage .back{position:absolute;inset:-40px;width:calc(100% + 80px);height:calc(100% + 80px);object-fit:cover;filter:blur(28px) brightness(.38);pointer-events:none}
+    .lockcard{position:relative;display:flex;flex-direction:column;align-items:center;gap:8px;max-width:340px;margin:16px;padding:24px 20px;border-radius:16px;
+      background:rgba(33,33,33,.92);text-align:center;color:var(--dim);box-shadow:0 4px 24px rgba(0,0,0,.5)}
+    .lockcard>i{display:flex;align-items:center;justify-content:center;width:52px;height:52px;border-radius:50%;background:rgba(254,182,1,.16);color:var(--gold)}
+    .lockcard>i .ic{width:24px;height:24px}
+    .lockcard b{color:var(--text);font-size:16px;line-height:22px}
+    .lockcard .gold{color:var(--gold);font-weight:700;font-size:15px}
+    .lockcard .acts{justify-content:center;margin-top:6px}
+    .lb-flag{position:absolute;top:10px;left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:6px;max-width:calc(100% - 24px);
+      padding:4px 12px;border-radius:2rem;background:rgba(0,0,0,.7);color:var(--gold);font-size:12px;line-height:16px;font-weight:600;pointer-events:none}
+    .lb-flag span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .lb-flag .ic{width:12px;height:12px}
+    .lb-spin{position:absolute;right:14px;top:14px;display:flex;padding:7px;border-radius:50%;background:rgba(0,0,0,.6);pointer-events:none}
+    .lb-note{position:absolute;left:50%;bottom:14px;transform:translateX(-50%);display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:10px;
+      width:max-content;max-width:calc(100% - 24px);padding:8px 8px 8px 16px;border-radius:12px;background:rgba(26,26,26,.95);
+      border-left:3px solid var(--bad);box-shadow:0 2px 8px rgba(0,0,0,.5);z-index:2}
+    .nav{position:absolute;top:50%;transform:translateY(-50%);width:44px;height:64px;border-radius:8px;border:0;
+      background:rgba(62,63,66,.8);color:#fff;display:flex;align-items:center;justify-content:center;padding:0;z-index:1}
+    .nav:hover{background:var(--ctl)}
     .nav.prev{left:8px}.nav.next{right:8px}
-    .nav:disabled{opacity:.3}
+    .nav:disabled{opacity:.25;pointer-events:none}
+    .lb .side{flex:none;width:300px;padding:8px 16px 20px;background:#212121;border-left:1px solid var(--line);overflow-x:hidden;overflow-y:auto;
+      overscroll-behavior:contain;display:none;user-select:text;-webkit-user-select:text}
+    .lb.info .side{display:block}
+    .kv{display:flex;justify-content:space-between;gap:12px;padding:8px 0;border-bottom:1px solid var(--line)}
+    .kv span:first-child{color:var(--dim);flex:none}
+    .kv span:last-child{text-align:right;overflow-wrap:anywhere;min-width:0}
+    .strip{flex:none;position:relative;display:flex;gap:4px;padding:8px 12px;overflow-x:auto;overflow-y:hidden;background:#212121;
+      scrollbar-width:none;overscroll-behavior:contain;z-index:3}
+    .strip::-webkit-scrollbar{display:none}
+    .strip button{position:relative;flex:none;width:46px;height:60px;border-radius:6px;border:2px solid transparent;padding:0;overflow:hidden;
+      background:var(--raise);opacity:.5;color:#fff}
+    .strip button img{width:100%;height:100%;object-fit:cover;display:block}
+    .strip button.locked img{filter:blur(4px) brightness(.6)}
+    .strip button .ic{position:absolute;left:50%;top:50%;width:14px;height:14px;margin:-7px 0 0 -7px;filter:drop-shadow(0 0 2px #000)}
+    .strip button.cur{border-color:#f8f8f8;opacity:1}
+    .strip button:hover{opacity:1}
+    /* a tap on a phone clears the screen down to the picture */
+    .lb.bare .tools,.lb.bare .strip,.lb.bare .nav,.lb.bare .side{display:none}
 
-    .toasts{position:fixed;left:50%;bottom:64px;transform:translateX(-50%);z-index:2147483604;
-      display:flex;flex-direction:column;gap:8px;align-items:center}
-    .toast{background:var(--raise);border:1px solid var(--line);border-radius:10px;padding:9px 14px;
-      box-shadow:0 8px 30px rgba(0,0,0,.5);max-width:80vw}
-    .toast.good{border-color:var(--good)}.toast.bad{border-color:var(--bad)}
+    /* ----- VR ----- */
+    .vrfull{background:#000}
+    .vrfull .vrstage{flex:1;min-height:0;position:relative;background:#000}
+    .vrstage .vrvid,.vrstage .vrcanvas{position:absolute;inset:0;width:100%;height:100%;display:block}
+    .vrstage .vrvid{object-fit:contain;background:#000}
+    .vrstage .vrcanvas{cursor:grab;touch-action:none}
+    .vrstage .vrcanvas:active{cursor:grabbing}
+
+    /* ----- messages: never in the way of a control, a tap sends one away ----- */
+    .toasts{position:fixed;left:50%;top:calc(var(--top) + 8px + env(safe-area-inset-top,0px));transform:translateX(-50%);z-index:2147483604;
+      display:flex;flex-direction:column;gap:8px;align-items:center;pointer-events:none;width:max-content;max-width:calc(100vw - 24px)}
+    .toast{pointer-events:auto;cursor:pointer;background:#1a1a1a;color:#f8f8f8;border-radius:8px;padding:10px 14px;border-left:3px solid var(--ctl);
+      box-shadow:0 2px 8px rgba(0,0,0,.5);max-width:100%;overflow-wrap:anywhere}
+    .toast.good{border-left-color:var(--good)}.toast.bad{border-left-color:var(--bad)}
+    /* phones: at the bottom, clear of the site's header, logo and bell, and
+       above its bottom bar / chat input. On any touch or narrow screen a
+       message takes no taps at all — what is under it stays pressable — and
+       goes away by itself. */
+    @media (max-width:479px){.toasts{top:auto;bottom:calc(72px + env(safe-area-inset-bottom,0px));
+      max-width:calc(100vw - 24px - env(safe-area-inset-left,0px) - env(safe-area-inset-right,0px))}}
+    @media (max-width:1023px),(pointer:coarse){.toast{pointer-events:none;cursor:default}}
+
+    @media (max-width:768px){
+      .root{--tap:40px;font-size:14px;line-height:20px}
+      .sheet,.sheet.left,.sheet.right{top:0;left:0;right:0;width:100%;border:0;box-shadow:none;
+        padding:env(safe-area-inset-top,0px) env(safe-area-inset-right,0px) env(safe-area-inset-bottom,0px) env(safe-area-inset-left,0px)}
+      .full{top:0;padding:env(safe-area-inset-top,0px) env(safe-area-inset-right,0px) env(safe-area-inset-bottom,0px) env(safe-area-inset-left,0px)}
+      .lb{padding:env(safe-area-inset-top,0px) env(safe-area-inset-right,0px) env(safe-area-inset-bottom,0px) env(safe-area-inset-left,0px)}
+      .field{font-size:16px}
+      .btn.small{height:var(--tap);padding:0 14px;font-size:13px}
+      .tabs button{height:56px}
+      .row{min-height:44px}
+      .opt{min-height:52px}
+      .opt .t span{font-size:12px;line-height:16px}
+      h2{font-size:13px}
+      .seg button{height:var(--tap)}
+      .tools{padding:6px 6px 6px 12px}
+      .tools .search{order:9;flex:1 1 100%;max-width:none}
+      .full>.tools h1{flex:1 1 calc(100% - 60px)}
+      .full>.tools .x{order:1}
+      .full>.tools .search{order:2}
+      .full>.tools .sp{display:none}
+      .full>.tools>*{order:3}
+      .full>.tools>h1{order:0}
+      .filters{grid-template-columns:repeat(2,minmax(0,1fr))}
+      .filters.line>.field{flex:1 1 100%;max-width:none}
+      .grid{grid-template-columns:repeat(auto-fill,minmax(140px,1fr))}
+      .nav{background:rgba(0,0,0,.45);width:40px;height:56px}
+      .nav.prev{left:4px}.nav.next{right:4px}
+      .lb .side{position:absolute;left:0;right:0;bottom:0;width:auto;max-height:60%;padding:8px 16px 16px;border:0;border-radius:16px 16px 0 0;z-index:2;
+        box-shadow:0 -4px 24px rgba(0,0,0,.6)}
+      .lb .tools{padding:4px 2px 4px 12px;gap:0}
+      .strip{padding:6px 8px}
+      .galf{padding:8px}
+      .galf .kinds{flex:1 1 0}
+      .galf .morebtn{display:inline-flex}
+      .galf .more{display:none;flex:1 1 100%;flex-wrap:wrap;gap:8px;align-items:center;min-width:0}
+      .galf.open .more{display:flex}
+      .galf select.field{flex:1 1 calc(50% - 4px)}
+      .galf input.field{flex:1 1 100%;max-width:none}
+      .gal-day{padding:14px 10px 0}
+      .row.rwrap>.acts.fit{flex:1 1 100%}
+      .size input{width:96px}
+    }
+    /* fingers swipe: no arrows on a phone, where they would sit under a pinch */
+    @media (max-width:768px) and (pointer:coarse){.nav{display:none}}
+    @media (max-width:400px){
+      .stats.four{grid-template-columns:repeat(3,minmax(0,1fr))}
+      .stat{padding:8px 10px}
+      .stat .v{font-size:16px}
+    }
+    @media (prefers-reduced-motion:reduce){.sw,.sw::after,.gt video,.gt img,.slide.snap,.stage .pic.ease,.tile .shot video{transition:none}.spin{animation-duration:2s}}
   `;
 
   // ---------- state ----------
   const ui = {
     open: false,
     tab: 'tokens',
-    view: null, // null | 'finder' | 'gallery'
-    gallery: Object.assign({ filter: 'video', dedupe: true, q: '', tile: 240, info: false, byDay: false },
-      (() => { try { return JSON.parse(localStorage.getItem('sce:gallery') || '{}'); } catch (e) { return {}; } })()),
+    page: null, // the Settings page that is open, null for the list of them
+    view: null, // null | 'finder' | 'gallery' | 'performer' | 'purge' | 'vr'
+    // filter: all | photo | video | locked · sort: new | old · group: none | day | month | person
+    // from: any | them | me · peer: null (the open conversation) | '*' | a saved person's id
+    gallery: (() => {
+      const g = { filter: 'all', dedupe: true, q: '', tile: 200, info: false, sort: 'new', group: 'none', from: 'any', peer: null, more: false };
+      try {
+        const p = JSON.parse(localStorage.getItem('sce:gallery') || '{}') || {};
+        if (/^(all|photo|video|trailer|locked)$/.test(p.filter)) g.filter = p.filter;
+        if (typeof p.dedupe === 'boolean') g.dedupe = p.dedupe;
+        if (p.tile >= 110 && p.tile <= 360) g.tile = Number(p.tile);
+        if (p.sort === 'old') g.sort = 'old';
+        if (/^(day|month|person)$/.test(p.group)) g.group = p.group; else if (p.byDay && !p.group) g.group = 'day';
+        if (p.from === 'them' || p.from === 'me') g.from = p.from;
+      } catch (e) {}
+      return g;
+    })(),
     finder: { q: '', newOnly: false, favOnly: false, hd: false, lovense: false, mobile: 'any',
-      status: 'any', country: '', maxRate: 0, sort: 'viewers', limit: 240, offline: false, menuQ: '' },
+      status: 'any', country: '', maxRate: 0, sort: 'viewers', limit: 240, offline: false, menuQ: '', showFilters: null },
   };
 
-  let host, root, dockEl, panelEl, viewEl, lbEl, toastsEl, mountedAt = 0;
+  let host, root, panelEl, viewEl, lbEl, toastsEl;
 
   function mount() {
     if (host) {
@@ -4901,6 +5895,10 @@
     for (const type of ['keydown', 'keyup', 'keypress', 'wheel', 'touchmove']) {
       window.addEventListener(type, e => {
         if (e.target !== host) return;
+        // With the focus on one of our own buttons nothing below would ever hear
+        // these, so the gallery's keys and the viewer's wheel are served here.
+        if (type === 'keydown' && !e.altKey && (lbEl || ui.view === 'gallery')) onKey(e);
+        else if (type === 'wheel' && lbEl) lbWheel(e);
         if (type !== 'keydown' || !(e.altKey && !e.ctrlKey && /^[sbxf]$/i.test(e.key))) e.stopImmediatePropagation();
       }, { capture: true, passive: type === 'wheel' || type === 'touchmove' });
     }
@@ -4909,8 +5907,12 @@
     shadow.append(root);
     document.documentElement.append(host);
     document.addEventListener('keydown', onKey, true);
-    mountedAt = Date.now();
-    setTimeout(renderDock, 6500);
+    // the panel hangs under the site's header: follow it while something is open
+    let placing = 0;
+    const follow = () => { if (placing || !(ui.open || ui.view)) return; placing = requestAnimationFrame(() => { placing = 0; place(); }); };
+    window.addEventListener('resize', follow, { passive: true });
+    window.addEventListener('scroll', follow, { passive: true });
+    place();
   }
 
   function onKey(e) {
@@ -4925,64 +5927,65 @@
       if (lbEl) { closeLightbox(); e.stopPropagation(); }
       else if (ui.view) { setView(null); e.stopPropagation(); }
       else if (ui.open) { togglePanel(false); }
-    } else if (lbEl && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
-      e.preventDefault(); stepLightbox(e.key === 'ArrowLeft' ? -1 : 1);
+    } else if (lbEl && !e.ctrlKey && !e.metaKey && !e.altKey && lbKey(e)) {
+      e.preventDefault(); e.stopPropagation();
     }
   }
 
   SCE.toast = (text, kind) => {
     if (!toastsEl) return null;
-    const t = h('div', { class: 'toast ' + (kind || ''), text });
+    place(); // under the site's header, wherever that is right now
+    const t = h('div', { class: 'toast ' + (kind || ''), text, onclick: () => t.remove() });
     toastsEl.append(t);
+    while (toastsEl.childElementCount > 3) toastsEl.firstElementChild.remove();
     setTimeout(() => t.remove(), kind === 'good' ? 9000 : 5000);
     return t;
   };
 
-  // ---------- dock ----------
-  // The entry point normally lives in the site's header (see inline.js). This
-  // small pill only appears when the header could not be found.
-  function renderDock() {
+  // Where the site's header ends: the panel and the views start there, so the
+  // header's own buttons (ours among them) stay in reach. Phones take the whole
+  // screen instead (see the CSS).
+  function place() {
     if (!root) return;
-    if (SCE.inline && SCE.inline.anchored) {
-      if (dockEl) { dockEl.remove(); dockEl = null; }
-      return;
-    }
-    if (Date.now() - mountedAt < 6000) return; // give the page time to render its header
-    const c = SCE.counter;
-    const spent = c.spentTips + c.spentOther;
-    const el = h('button', {
-      class: 'dock ' + SCE.settings.dockSide, title: 'SC Enhancer (Alt+S)',
-      'aria-label': 'Open SC Enhancer', onclick: () => togglePanel(),
-    },
-      h('span', { class: 'coin' }),
-      h('b', { text: typeof c.balance === 'number' ? (c.balanceEstimated ? '~' : '') + fmt.amt(c.balance) : 'SC' }),
-      spent > 0 && h('span', { class: 'spent', text: `spent ${fmt.amt(spent)}` }),
-      SCE.lottery && SCE.lottery.won() && h('span', { class: 'flag', title: 'Giveaway won' }));
-    if (dockEl) dockEl.replaceWith(el); else root.append(el);
-    dockEl = el;
-    dockEl.hidden = !!ui.view;
-  }
-
-  // The panel drops down from the header, on the side where the header button is.
-  function placePanel() {
-    if (!panelEl) return;
-    const head = document.querySelector('.header-top, .header-top-without-adult, header');
-    const bottom = head ? Math.max(0, head.getBoundingClientRect().bottom) : 0;
-    panelEl.style.top = `${Math.round(bottom + 8)}px`;
+    let top = 0;
+    try {
+      const head = document.querySelector('.header-top, .header-top-without-adult, header');
+      const r = head && head.getBoundingClientRect();
+      if (r && r.height > 0 && r.bottom > 0 && r.bottom < window.innerHeight * 0.35) top = Math.round(r.bottom);
+    } catch (e) {}
+    root.style.setProperty('--top', top + 'px');
     root.classList.toggle('blur', !!SCE.settings.blur);
     root.classList.toggle('peek', !!SCE.settings.blurPeek);
   }
 
   // ---------- panel ----------
   function togglePanel(force) {
+    const was = ui.open;
     ui.open = force == null ? !ui.open : force;
     renderPanel();
+    if (was !== ui.open) SCE.emit('ui', { open: ui.open, view: ui.view });
   }
 
-  const TABS = [['tokens', 'Tokens'], ['room', 'Room'], ['rec', 'Record'], ['giveaway', 'Giveaway'], ['media', 'Media'], ['settings', 'Settings']];
+  const TABS = [['tokens', 'Tokens'], ['room', 'Room'], ['rec', 'Record'], ['giveaway', 'Giveaway'], ['media', 'Inbox'], ['settings', 'Settings']];
+
+  // append that skips empty slots (DOM append would print "null")
+  const put = (el, ...kids) => { for (const k of kids.flat(4)) if (k != null && k !== false) el.append(k); };
+  const emptyState = (title, text, action) => h('div', { class: 'empty' }, title && h('b', { text: title }), text && h('span', { text }), action);
+  const section = (title, ...kids) => h('div', { class: 'sec' }, title && h('h2', { text: title }), kids);
 
   // ----- Record tab (StreaMonitor) -----
+  // Also drawn into the site's own chat column by inline.js (renderRecInto),
+  // where performer.js' LIGHT_CSS styles the same class names.
   let recForm = { url: '', user: '', pass: '' };
+  let recTarget = null;
+  const recOpen = { adv: false, manual: '' };
+  // streamon.js sets i.auth ('ok' | 'trying' | 'failed' | 'offline'); older
+  // stored instances only have alive + token
+  const recAuth = i => i.auth || (!i.alive ? 'offline' : i.token ? 'ok' : 'failed');
+  const rerenderRec = () => {
+    renderPanel();
+    if (recTarget && recTarget.isConnected) { recTarget.textContent = ''; tabRec(recTarget); }
+  };
   function tabRec(body) {
     const S = SCE.streamon;
     const cur = S.instances.find(i => i.base === S.active);
@@ -4993,82 +5996,99 @@
       const e = S.entries(model);
       const sc = e.SC, vr = e.SCVR;
       const stateOf = m => !m ? 'not added' : S.describe(m);
-      body.append(h('div', null, h('h2', { text: `This room · ${model}` }),
-        h('div', { class: 'card' },
-          cur && cur.token ? h('div', { class: 'list' },
-            h('div', { class: 'row' }, h('span', { class: 'grow', text: 'Normal stream' }),
+      put(body,h('div', null, h('h2', { text: `This room · ${model}` }),
+        h('div', { class: 'card list' },
+          cur && recAuth(cur) === 'ok' ? [
+            h('div', { class: 'row' }, h('span', { class: 'grow lbl', text: 'Normal stream' }),
               h('span', { class: 'pill ' + (sc && sc.recording ? 'good' : sc ? 'warn' : ''), text: stateOf(sc) }),
               sc ? h('button', { class: 'btn', text: 'Remove', disabled: S.busy, onclick: () => S.remove(model, 'SC') })
                  : h('button', { class: 'btn primary', text: 'Record', disabled: S.busy, onclick: () => S.register(model, 'SC') })),
-            h('div', { class: 'row' }, h('span', { class: 'grow', text: 'VR stream' }),
+            h('div', { class: 'row' }, h('span', { class: 'grow lbl', text: 'VR stream' }),
               h('span', { class: 'pill ' + (vr && vr.recording ? 'good' : vr ? 'warn' : ''), text: stateOf(vr) }),
               vr ? h('button', { class: 'btn', text: 'Remove', disabled: S.busy, onclick: () => S.remove(model, 'SCVR') })
                  : h('button', { class: 'btn primary', text: 'Record VR', disabled: S.busy, onclick: () => S.register(model, 'SCVR') })),
             h('div', { class: 'row' }, h('span', { class: 'grow muted', text: 'Both at once' }),
               (sc && vr) ? h('button', { class: 'btn', text: 'Remove both', disabled: S.busy, onclick: () => S.remove(model, 'SC*') })
-                         : h('button', { class: 'btn', text: 'Record both', disabled: S.busy, onclick: () => S.register(model, 'SC*') })))
-          : h('div', { class: 'muted small', text: cur ? 'Log in to the instance below to control it.' : 'Pick or find a StreaMonitor instance below.' }))));
+                         : h('button', { class: 'btn', text: 'Record both', disabled: S.busy, onclick: () => S.register(model, 'SC*') }))]
+          : h('div', { class: 'row muted small', text: !cur ? 'No recorder selected yet. They are found and signed in to automatically.'
+            : recAuth(cur) === 'trying' ? `Signing in to ${cur.name}…`
+            : recAuth(cur) === 'pending' ? (cur.authError || `Approve this browser on ${cur.name}.`)
+            : recAuth(cur) === 'offline' ? `${cur.name} is offline.`
+            : `Could not sign in to ${cur.name}. See below.` }))));
     } else {
-      body.append(h('div', { class: 'muted', text: 'Open a room to add or remove it on StreaMonitor.' }));
+      put(body,h('div', { class: 'card muted small', text: 'Open a room to add or remove it on StreaMonitor.' }));
     }
 
-    // instances
-    body.append(h('div', null, h('div', { class: 'between' }, h('h2', { text: 'StreaMonitor instances' }),
-        h('button', { class: 'btn quiet', text: S.scanning ? 'Scanning…' : 'Scan network', disabled: S.scanning, onclick: () => S.scan() })),
+    // instances: found and signed in to automatically (streamon.js autoConnect);
+    // nothing to type here unless a sign-in failed
+    const VIA = { token: 'saved session', extension: 'extension key', default: 'default login' };
+    const pillOf = i => {
+      const a = recAuth(i);
+      if (a === 'ok') return h('span', { class: 'pill good', title: [i.authVia && `Signed in with the ${VIA[i.authVia] || i.authVia}`, i.update && `build ${i.update.build}`].filter(Boolean).join(' · '), text: 'connected' });
+      if (a === 'trying') return h('span', { class: 'pill warn', text: 'signing in…' });
+      if (a === 'pending') return h('span', { class: 'pill warn', title: i.authError || '', text: 'waiting for approval' });
+      if (a === 'failed') return h('span', { class: 'pill bad', title: i.authError || '', text: 'sign-in failed' });
+      return h('span', { class: 'pill', text: 'offline' });
+    };
+    const disclose = (open, label, onclick) => h('button', { class: 'btn link', type: 'button', 'aria-expanded': String(!!open), text: `${open ? '▾' : '▸'} ${label}`, onclick });
+    const manual = i => {
+      const open = recOpen.manual === i.base;
+      return [
+        h('div', { class: 'row small' }, h('span', { class: 'grow muted', style: 'white-space:normal', text: i.authError ? `Automatic sign-in failed: ${i.authError}` : 'Automatic sign-in failed.' })),
+        h('div', { class: 'row' }, disclose(open, 'Sign in manually', () => { recOpen.manual = open ? '' : i.base; recForm.pass = ''; rerenderRec(); })),
+        open ? h('form', { class: 'row rwrap', onsubmit: e => { e.preventDefault(); Promise.resolve(S.login(i.base, recForm.user || i.user || 'admin', recForm.pass)).then(ok => { if (ok) { recForm.pass = ''; recOpen.manual = ''; } }); } },
+          h('input', { class: 'field grow', style: 'flex:1 1 120px', placeholder: 'username', value: recForm.user || i.user || 'admin', autocomplete: 'username', autocapitalize: 'off', 'aria-label': `Username for ${i.name}`, oninput: e => { recForm.user = e.target.value; } }),
+          h('input', { class: 'field grow', style: 'flex:1 1 120px', type: 'password', placeholder: 'password', value: recForm.pass, autocomplete: 'current-password', 'aria-label': `Password for ${i.name}`, oninput: e => { recForm.pass = e.target.value; } }),
+          h('button', { class: 'btn primary', type: 'submit', text: 'Sign in', disabled: S.busy })) : null];
+    };
+    put(body,h('div', null, h('div', { class: 'between' }, h('h2', { text: 'Recorders' }),
+        h('button', { class: 'btn quiet small', text: S.scanning ? 'Scanning…' : 'Rescan', title: 'Look for recorders on the network again', disabled: S.scanning, onclick: () => S.scan() })),
       h('div', { class: 'card list' },
-        S.instances.length ? S.instances.map(i => h('div', { class: 'row' },
-          h('input', { type: 'radio', name: 'sce-inst', checked: i.base === S.active, 'aria-label': `Use ${i.name}`, onchange: () => S.select(i.base) }),
-          h('span', { class: 'grow' }, h('span', { text: i.name }),
-            h('span', { class: 'sub', text: `  ${i.base}${i.info ? ` · ${i.info.totalModels} models, ${i.info.recordingModels} recording` : ''}` })),
-          i.update && i.update.pending ? h('button', { class: 'btn primary', text: 'Restart & update', title: `New build from ${i.update.modified}; running build ${i.update.build}`,
-            onclick: () => S.applyUpdate(i.base) }) : null,
-          h('span', { class: 'pill ' + (i.alive ? 'good' : i.lastSeen ? 'warn' : ''), title: i.update ? `build ${i.update.build}` : '', text: i.alive ? (i.token ? 'connected' : 'login needed') : 'offline' }),
-          h('button', { class: 'btn quiet', text: 'Open ↗', title: 'Open the StreaMonitor dashboard', onclick: () => S.openDashboard(i.base) }),
-          h('button', { class: 'x', text: '✕', 'aria-label': `Forget ${i.name}`, onclick: () => S.removeInstance(i.base) })))
-        : h('div', { class: 'muted small', text: 'None yet. Scan the network (localhost and the ranges below) or add an address.' }),
-        h('div', { class: 'row', style: 'gap:6px' },
-          h('input', { class: 'field grow', placeholder: 'http://192.168.1.20:5000', value: recForm.url, 'aria-label': 'Instance address',
-            oninput: e => { recForm.url = e.target.value; } }),
-          h('button', { class: 'btn', text: 'Add', onclick: () => { if (S.addInstance(recForm.url)) recForm.url = ''; } })),
-        h('div', { class: 'row', style: 'gap:6px' },
-          h('span', { class: 'small muted', text: 'Extra ranges' }),
-          h('input', { class: 'field grow', placeholder: 'optional, e.g. 10.0.0 — common home ranges are scanned automatically', value: S.scanBases, 'aria-label': 'Extra ranges to scan',
-            onchange: e => { S.scanBases = e.target.value; SCE.storage.set('streamon', { instances: S.instances, active: S.active, scanBases: S.scanBases }); } })))));
-
-    // login for the active instance
-    if (cur && !cur.token) {
-      body.append(h('div', null, h('h2', { text: `Log in to ${cur.name}` }),
-        h('form', { class: 'card', onsubmit: e => { e.preventDefault(); S.login(cur.base, recForm.user || cur.user || 'admin', recForm.pass).then(ok => { if (ok) recForm.pass = ''; }); } },
-          h('div', { class: 'row', style: 'gap:6px' },
-            h('input', { class: 'field grow', placeholder: 'username', value: recForm.user || cur.user || 'admin', autocomplete: 'username', 'aria-label': 'StreaMonitor username', oninput: e => { recForm.user = e.target.value; } }),
-            h('input', { class: 'field grow', type: 'password', placeholder: 'password', value: recForm.pass, autocomplete: 'current-password', 'aria-label': 'StreaMonitor password', oninput: e => { recForm.pass = e.target.value; } }),
-            h('button', { class: 'btn primary', type: 'submit', text: 'Log in', disabled: S.busy })),
-          h('div', { class: 'small muted', text: 'Only the session token is stored, never the password.' }))));
-    }
+        S.instances.length ? S.instances.map(i => [h('div', { class: 'row rwrap' },
+          h('label', { class: 'tick' }, h('input', { type: 'radio', name: 'sce-inst', checked: i.base === S.active, 'aria-label': `Use ${i.name}`, onchange: () => S.select(i.base) })),
+          h('span', { class: 'grow stack' }, h('span', { text: i.name }),
+            h('span', { class: 'sub', text: `${i.base}${i.info ? ` · ${i.info.totalModels} models, ${i.info.recordingModels} recording` : ''}` })),
+          pillOf(i),
+          h('span', { class: 'acts' },
+            i.update && i.update.pending ? h('button', { class: 'btn primary small', text: 'Restart & update', title: `New build from ${i.update.modified}; running build ${i.update.build}`,
+              onclick: () => S.applyUpdate(i.base) }) : null,
+            h('button', { class: 'btn quiet small', text: 'Dashboard ↗', title: 'Open the StreaMonitor dashboard', onclick: () => S.openDashboard(i.base) }),
+            h('button', { class: 'btn quiet small', text: 'Forget', 'aria-label': `Forget ${i.name}`, onclick: () => S.removeInstance(i.base) }))),
+          recAuth(i) === 'failed' ? manual(i) : null,
+          recAuth(i) === 'pending' ? h('div', { class: 'row small' }, h('span', { class: 'grow muted', style: 'white-space:normal', text: i.authError || 'Approve this browser on the StreaMonitor machine.' })) : null])
+        : h('div', { class: 'row muted small', text: S.scanning ? 'Looking for recorders on your network…' : 'No recorder found yet. They are searched for and signed in to automatically.' }),
+        h('div', { class: 'row' }, disclose(recOpen.adv, 'Advanced', () => { recOpen.adv = !recOpen.adv; rerenderRec(); })),
+        recOpen.adv ? [
+          h('div', { class: 'row' },
+            h('input', { class: 'field grow', placeholder: 'http://192.168.1.20:5000', value: recForm.url, 'aria-label': 'Recorder address', inputMode: 'url', autocapitalize: 'off',
+              oninput: e => { recForm.url = e.target.value; } }),
+            h('button', { class: 'btn', text: 'Add', onclick: () => { if (S.addInstance(recForm.url)) recForm.url = ''; } })),
+          h('div', { class: 'row' },
+            h('input', { class: 'field grow', placeholder: 'Extra ranges to scan, e.g. 10.0.0', title: 'Common home ranges and localhost are scanned automatically', value: S.scanBases, 'aria-label': 'Extra ranges to scan',
+              onchange: e => { S.scanBases = e.target.value; SCE.storage.set('streamon', { instances: S.instances, active: S.active, scanBases: S.scanBases }); } }))] : null)));
 
     // models on the instance: this site's (SC / SCVR) are managed here; other
     // sites' entries are only counted, the recorder's own dashboard handles them
-    if (cur && cur.token && S.models) {
+    if (cur && recAuth(cur) === 'ok' && S.models) {
       const isSC = m => /^SC(VR)?$/i.test(String(m.siteSlug || m.site || ''));
       const list = S.models.filter(isSC).sort((a, b) => (b.recording - a.recording) || a.username.localeCompare(b.username));
       const others = S.models.filter(m => !isSC(m));
       const otherRec = others.filter(m => m.recording).length;
-      body.append(h('div', null, h('h2', { text: `On ${cur.name} · ${list.length} Stripchat` }),
+      put(body,h('div', null, h('h2', { text: `On ${cur.name} · ${list.length} Stripchat` }),
         h('div', { class: 'card list' }, list.slice(0, 60).map(m => h('div', { class: 'row' },
           h('span', { class: 'grow' }, h('a', { href: (SCE.site || '') + '/' + encodeURIComponent(m.username), target: SCE.site ? '_blank' : null, style: 'color:inherit', text: m.username }),
             h('span', { class: 'sub', text: `  ${m.siteSlug === 'SCVR' ? 'VR' : 'normal'}` })),
           h('span', { class: 'pill ' + (m.recording ? 'good' : m.running ? 'warn' : ''), text: S.describe(m) }),
           h('button', { class: 'x', type: 'button', text: '✕', title: 'Remove from the recorder', 'aria-label': `Remove ${m.username} (${m.siteSlug})`, disabled: S.busy,
             onclick: e => { e.preventDefault(); e.stopPropagation(); S.remove(m.username, m.siteSlug); } }))),
-          !list.length ? h('div', { class: 'small muted', text: 'No Stripchat models on this recorder yet.' }) : null),
-        others.length ? h('div', { class: 'small muted', style: 'margin-top:6px' },
-          h('span', { text: `${others.length} on other sites (${[...new Set(others.map(m => m.site || m.siteSlug))].join(', ')})${otherRec ? `, ${otherRec} recording` : ''} · ` }),
-          h('a', { href: '#', style: 'color:inherit', text: 'open the recorder dashboard', onclick: e => { e.preventDefault(); S.openDashboard(cur.base); } })) : null));
+          !list.length ? h('div', { class: 'row small muted', text: 'No Stripchat models on this recorder yet.' }) : null),
+        others.length ? h('div', { class: 'small muted', style: 'margin:8px 4px 0' },
+          `${others.length} on other sites (${[...new Set(others.map(m => m.site || m.siteSlug))].join(', ')})${otherRec ? `, ${otherRec} recording` : ''}: manage them on the recorder's dashboard.`) : null));
     }
-    if (S.note) body.append(h('div', { class: 'small muted', text: S.note }));
+    if (S.note) put(body,h('div', { class: 'small muted', text: S.note }));
 
     // recordings on disk
-    if (cur && cur.token) recFiles(body, S, model);
+    if (cur && recAuth(cur) === 'ok') recFiles(body, S, model);
   }
 
   const fmtBytes = n => n >= 1e9 ? (n / 1e9).toFixed(2) + ' GB' : n >= 1e6 ? (n / 1e6).toFixed(0) + ' MB' : n >= 1e3 ? (n / 1e3).toFixed(0) + ' kB' : n + ' B';
@@ -5076,7 +6096,7 @@
   function recFiles(body, S, model) {
     const F = S.files;
     if (F.supported === false) {
-      body.append(h('div', null, h('h2', { text: 'Recordings' }),
+      put(body,h('div', null, h('h2', { text: 'Recordings' }),
         h('div', { class: 'card small muted', text: 'This StreaMonitor build has no file API. Update it to the build with /api/files to delete, merge and move recordings from here.' })));
       return;
     }
@@ -5088,29 +6108,29 @@
       const files = (L && L.files) || [];
       const vids = files.filter(f => f.video);
       const selected = [...recSel].filter(n => files.some(f => f.name === n));
-      body.append(h('div', null,
-        h('div', { class: 'between' }, h('h2', { text: `${F.folder.name}` }), h('button', { class: 'btn quiet', text: '← Folders', onclick: () => { recSel = new Set(); S.closeFolder(); } })),
+      put(body,h('div', null,
+        h('div', { class: 'between' }, h('h2', { text: `${F.folder.name}` }), h('button', { class: 'btn quiet small', text: '← Folders', onclick: () => { recSel = new Set(); S.closeFolder(); } })),
         h('div', { class: 'card' },
-          L && L.bot && L.bot.recording ? h('div', { class: 'small muted', style: 'margin-bottom:6px', text: 'Recording now: the newest file is protected.' }) : null,
-          h('div', { style: 'display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px' },
-            h('button', { class: 'btn', text: selected.length ? `Merge ${selected.length} selected` : `Merge all ${vids.length} videos`, disabled: (selected.length ? selected.length : vids.length) < 2,
+          L && L.bot && L.bot.recording ? h('div', { class: 'small muted', style: 'margin-bottom:8px', text: 'Recording now: the newest file is protected.' }) : null,
+          h('div', { class: 'acts', style: 'margin-bottom:8px' },
+            h('button', { class: 'btn small', text: selected.length ? `Merge ${selected.length} selected` : `Merge all ${vids.length} videos`, disabled: (selected.length ? selected.length : vids.length) < 2,
               title: 'Joins the clips into one file with ffmpeg (stream copy, no re-encode)', onclick: () => S.merge(selected.length ? selected : null, false) }),
-            h('button', { class: 'btn', text: 'Merge + delete sources', disabled: (selected.length ? selected.length : vids.length) < 2,
+            h('button', { class: 'btn small', text: 'Merge + delete sources', disabled: (selected.length ? selected.length : vids.length) < 2,
               onclick: () => S.merge(selected.length ? selected : null, true) }),
-            h('button', { class: 'btn', text: selected.length ? `Delete ${selected.length}` : 'Delete…', disabled: !selected.length,
+            h('button', { class: 'btn small', text: selected.length ? `Delete ${selected.length}` : 'Delete…', disabled: !selected.length,
               onclick: () => { if (confirmDelete(selected)) S.deleteFiles(selected); } }),
-            h('button', { class: 'btn', text: 'Move folder to unprocessed', onclick: () => S.moveFolder(F.folder.root, F.folder.name) }),
-            h('button', { class: 'btn', text: 'StripHelper', title: 'Remux, repair timestamps, merge into one file and make the thumbnail sheet (runs on the recorder PC)',
+            h('button', { class: 'btn small', text: 'Move to unprocessed', title: 'Move this folder to unprocessed', onclick: () => S.moveFolder(F.folder.root, F.folder.name) }),
+            h('button', { class: 'btn small', text: 'StripHelper', title: 'Remux, repair timestamps, merge into one file and make the thumbnail sheet (runs on the recorder PC)',
               onclick: () => S.process(F.folder.root, F.folder.name) }),
-            h('button', { class: 'btn quiet', text: selected.length === files.length ? 'None' : 'All', onclick: () => { recSel = selected.length === files.length ? new Set() : new Set(files.map(f => f.name)); renderPanel(); } })),
+            h('button', { class: 'btn quiet small', text: selected.length === files.length ? 'Select none' : 'Select all', onclick: () => { recSel = selected.length === files.length ? new Set() : new Set(files.map(f => f.name)); rerenderRec(); } })),
           !L ? h('div', { class: 'muted small', text: 'Loading…' }) : L.error ? h('div', { class: 'muted small', text: `Could not list: ${L.error}` }) :
           !files.length ? h('div', { class: 'muted small', text: 'Empty folder.' }) :
           h('div', { class: 'list' }, files.map(f => h('label', { class: 'row', style: 'cursor:pointer' },
-            h('input', { type: 'checkbox', checked: recSel.has(f.name), 'aria-label': `Select ${f.name}`, onchange: e => { if (e.target.checked) recSel.add(f.name); else recSel.delete(f.name); renderPanel(); } }),
-            h('span', { class: 'grow', title: f.name, text: f.name }),
-            h('span', { class: 'sub', text: new Date(f.mtime).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' }) }),
+            h('input', { type: 'checkbox', checked: recSel.has(f.name), 'aria-label': `Select ${f.name}`, onchange: e => { if (e.target.checked) recSel.add(f.name); else recSel.delete(f.name); rerenderRec(); } }),
+            h('span', { class: 'grow stack', title: f.name }, h('span', { text: f.name }),
+              h('span', { class: 'sub', text: new Date(f.mtime).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' }) })),
             h('span', { class: 'num', text: fmtBytes(f.bytes) })))))));
-      if (F.jobs.length) body.append(jobsCard(F));
+      if (F.jobs.length) put(body,jobsCard(F));
       return;
     }
 
@@ -5119,30 +6139,31 @@
     const groups = new Map();
     for (const f of F.folders) { const k = `${f.kind} · ${f.root}`; if (!groups.has(k)) groups.set(k, []); groups.get(k).push(f); }
     const folderRow = f => h('div', { class: 'row' },
-      h('button', { class: 'btn quiet grow', style: 'text-align:left;justify-content:flex-start;height:auto;padding:4px 8px', onclick: () => { recSel = new Set(); S.openFolder(f.root, f.name); } },
-        h('span', { text: f.name }), h('span', { class: 'sub', text: `  ${f.files} files · ${fmtBytes(f.bytes)}` })),
+      h('button', { class: 'btn link grow', title: 'Open this folder', onclick: () => { recSel = new Set(); S.openFolder(f.root, f.name); } },
+        h('span', { class: 'stack' }, h('span', { text: f.name }), h('span', { class: 'sub', text: `${f.files} files · ${fmtBytes(f.bytes)}` }))),
       f.bot && f.bot.recording ? h('span', { class: 'pill good', text: 'recording' }) : null,
-      f.kind === 'downloads' ? h('button', { class: 'btn quiet', text: '→ unprocessed', title: 'Move this folder to unprocessed', onclick: () => S.moveFolder(f.root, f.name) })
-        : h('button', { class: 'btn quiet', text: 'StripHelper', title: 'Merge + repair + thumbnails for this folder', onclick: () => S.process(f.root, f.name) }));
-    body.append(h('div', null,
-      h('div', { class: 'between' }, h('h2', { text: 'Recordings' }),
-        h('span', null, h('button', { class: 'btn quiet', text: 'Refresh', onclick: () => S.loadFolders() }),
-          h('button', { class: 'btn quiet', text: 'Move all to unprocessed', title: 'Every finished folder in downloads/', onclick: () => S.moveAll() }),
-          h('button', { class: 'btn quiet', text: 'StripHelper all', title: 'Run StripHelper over every unprocessed folder: merge, repair, thumbnails', onclick: () => S.process() }))),
-      mine.length ? h('div', { class: 'card list' }, h('div', { class: 'small muted', text: 'This room' }), mine.map(folderRow)) : null,
+      f.kind === 'downloads' ? h('button', { class: 'btn quiet small', text: 'Move', title: 'Move this folder to unprocessed', onclick: () => S.moveFolder(f.root, f.name) })
+        : h('button', { class: 'btn quiet small', text: 'StripHelper', title: 'Merge + repair + thumbnails for this folder', onclick: () => S.process(f.root, f.name) }));
+    put(body,h('div', null,
+      h('h2', { text: 'Recordings' }),
+      h('div', { class: 'acts', style: 'margin-bottom:8px' },
+        h('button', { class: 'btn quiet small', text: 'Refresh', onclick: () => S.loadFolders() }),
+        h('button', { class: 'btn quiet small', text: 'Move all to unprocessed', title: 'Every finished folder in downloads/', onclick: () => S.moveAll() }),
+        h('button', { class: 'btn quiet small', text: 'StripHelper all', title: 'Run StripHelper over every unprocessed folder: merge, repair, thumbnails', onclick: () => S.process() })),
+      mine.length ? h('div', { class: 'card list' }, h('div', { class: 'small muted', style: 'padding-top:8px', text: 'This room' }), mine.map(folderRow)) : null,
       ...[...groups].map(([k, list]) => h('div', { class: 'card list' },
-        h('div', { class: 'small muted', text: `${k} · ${list.length} folders` }),
+        h('div', { class: 'small muted', style: 'padding-top:8px;overflow-wrap:anywhere', text: `${k} · ${list.length} folders` }),
         list.slice(0, 40).map(folderRow),
-        list.length > 40 ? h('div', { class: 'small muted', text: `${list.length - 40} more not shown` }) : null)),
+        list.length > 40 ? h('div', { class: 'small muted', style: 'padding:8px 0', text: `${list.length - 40} more not shown` }) : null)),
       !F.folders.length ? h('div', { class: 'card small muted', text: 'No recording folders yet.' }) : null,
-      F.note ? h('div', { class: 'small muted', text: F.note }) : null));
-    if (F.jobs.length) body.append(jobsCard(F));
+      F.note ? h('div', { class: 'small muted', style: 'margin-top:8px', text: F.note }) : null));
+    if (F.jobs.length) put(body,jobsCard(F));
   }
   function jobsCard(F) {
     return h('div', null, h('h2', { text: 'Jobs on the recorder' }), h('div', { class: 'card list' }, F.jobs.slice(0, 8).map(j =>
       h('div', { class: 'row' },
-        h('span', { class: 'grow' }, h('span', { text: j.kind === 'process' ? `StripHelper · ${j.folder}` : j.output }),
-          h('span', { class: 'sub', text: j.kind === 'process' ? `  ${j.message || ''}` : `  ${j.folder} · ${j.inputs.length} files` })),
+        h('span', { class: 'grow stack' }, h('span', { text: j.kind === 'process' ? `StripHelper · ${j.folder}` : j.output }),
+          h('span', { class: 'sub', text: j.kind === 'process' ? `${j.message || ''}` : `${j.folder} · ${j.inputs.length} files` })),
         h('span', { class: 'pill ' + (j.state === 'done' ? 'good' : j.state === 'failed' ? 'bad' : 'warn'), title: j.message, text: j.state })))));
   }
   function confirmDelete(names) {
@@ -5155,35 +6176,34 @@
   function tabRoom(body) {
     const r = SCE.room;
     if (!r.modelId) {
-      body.append(h('div', { class: 'muted', text: 'Open a room to see its goal, audience, tip menu and stream details here.' }));
+      put(body,emptyState('No room open', 'Open a room to see its goal, audience, tip menu and stream details here.'));
       return;
     }
     const name = SCE.modelNames[r.modelId] || `Model ${r.modelId}`;
     const sh = SCE.share(r.modelId);
-    body.append(h('div', { class: 'between' },
-      h('span', { class: 'small muted', text: sh.studio ? `${sh.name || name} keeps ${sh.pct}% of the payout (studio)` : sh.tracked ? `${sh.name || name} is independent: keeps the whole payout` : 'Not in your performer list (counted as independent)' }),
-      h('button', { class: 'btn', text: 'Performer page', title: 'Income, tip menu and rates for this model, in its own tab',
-        onclick: () => SCE.ui.openPerformer(r.modelId, name) })));
     const facts = [];
     if (r.stream && r.stream.height) facts.push(`${r.stream.width}×${r.stream.height}${r.stream.fps ? ` at ${r.stream.fps} fps` : ''}${r.stream.mobile ? ', mobile' : ''}`);
     if (r.kingThreshold) facts.push(`King from ${fmt.amt(r.kingThreshold)}`);
     if (r.rates && r.rates.privateRate) facts.push(`Private ${fmt.amt(r.rates.privateRate)}/min${r.privates && r.privates.privateMinDuration ? ` (min ${r.privates.privateMinDuration} min)` : ''}`);
     if (r.rates && r.rates.spyRate) facts.push(`${r.privates && !r.privates.doSpy ? 'No spying' : `Spy ${fmt.amt(r.rates.spyRate)}/min`}`);
     if (r.privates && r.privates.ratingPrivate) facts.push(`privates rated ${r.privates.ratingPrivate.toFixed(1)}/5 by ${r.privates.ratingPrivateUsers}`);
-    body.append(h('div', null,
-      h('h2', { text: name }),
+    put(body,h('div', null,
+      h('div', { class: 'between' }, h('h2', { text: name }),
+        h('button', { class: 'btn quiet small', text: 'Performer page', title: 'Income, tip menu and rates for this model',
+          onclick: () => SCE.ui.openPerformer(r.modelId, name) })),
       h('div', { class: 'card' },
-        r.topic ? h('div', { style: 'margin-bottom:8px', text: r.topic }) : null,
+        r.topic ? h('div', { style: 'margin-bottom:8px;overflow-wrap:anywhere', text: r.topic }) : null,
         facts.length ? h('div', { class: 'small muted', text: facts.join(' · ') }) : null,
         r.king && r.king.name ? h('div', { class: 'small muted', text: `King: ${r.king.name} with ${fmt.amt(r.king.amount)}` }) : null,
-        !r.topic && !facts.length ? h('div', { class: 'muted small', text: 'Waiting for room details…' }) : null)));
+        !r.topic && !facts.length ? h('div', { class: 'busy small' }, h('span', { class: 'spin' }), 'Waiting for room details…') : null,
+        h('div', { class: 'small muted', style: 'margin-top:8px', text: sh.studio ? `${sh.name || name} keeps ${sh.pct}% of the payout (studio).` : sh.tracked ? `${sh.name || name} is independent: keeps the whole payout.` : 'Not in your performer list (counted as independent).' }))));
 
     const g = r.goal;
     if (g && g.isEnabled !== false && g.goal > 0) {
       const done = Math.max(0, g.goal - (g.left || 0));
-      body.append(h('div', null, h('h2', { text: 'Goal' }),
+      put(body,h('div', null, h('h2', { text: 'Goal' }),
         h('div', { class: 'card' },
-          g.description ? h('div', { style: 'margin-bottom:8px', text: g.description }) : null,
+          g.description ? h('div', { style: 'margin-bottom:8px;overflow-wrap:anywhere', text: g.description }) : null,
           h('div', { class: 'row' },
             h('span', { class: 'bar' }, h('i', { style: `width:${Math.min(100, (done / g.goal) * 100)}%` })),
             h('span', { class: 'num', text: `${fmt.amt(done)} of ${fmt.amt(g.goal)}` })),
@@ -5198,9 +6218,9 @@
       const tippers = (SCE.counter.models[r.modelId] || {}).tippers || {};
       const knights = r.knights || [];
       const viewers = (r.viewers || []).slice().sort((x, y) => y.level - x.level);
-      body.append(h('div', null, h('h2', { text: `Audience · ${total} watching` }),
+      put(body,h('div', null, h('h2', { text: `Audience · ${total} watching` }),
         h('div', { class: 'card' },
-          h('div', { class: 'stats', style: 'grid-template-columns:repeat(4,1fr)' }, cells.map(([l, v]) =>
+          h('div', { class: 'stats four' }, cells.map(([l, v]) =>
             h('div', null, h('div', { class: 'small muted', text: l }), h('div', { class: 'num', text: String(v || 0) })))),
           viewers.length ? h('div', { class: 'list', style: 'margin-top:10px' }, viewers.map(v => {
             const tip = tippers[v.id];
@@ -5213,8 +6233,8 @@
             ].filter(Boolean).join(' · ');
             return h('div', { class: 'row' },
               h('span', { class: 'pill', title: 'Level', text: String(v.level) }),
-              h('span', { class: 'grow' }, h('span', { text: v.username + (me ? ' (you)' : '') }),
-                extra && h('span', { class: 'sub', text: '  ' + extra })),
+              h('span', { class: 'grow stack' }, h('span', { text: v.username + (me ? ' (you)' : '') }),
+                extra && h('span', { class: 'sub', text: extra })),
               tip && h('span', { class: 'sub', title: 'Tipped while you were counting', text: fmt.amt(tip.a) }),
               h('span', { class: 'pill ' + (v.status === 'Ultimate' ? 'warn' : v.status === 'Green' ? 'good' : ''), text: v.status }));
           })) : null,
@@ -5224,10 +6244,10 @@
 
     if (r.tipMenu && r.tipMenu.length) {
       const items = r.tipMenu.slice().sort(menuSort === 'price' ? (x, y) => x.price - y.price : (x, y) => x.activity.localeCompare(y.activity));
-      body.append(h('div', null,
+      put(body,h('div', null,
         h('div', { class: 'between' }, h('h2', { text: `Tip menu · ${items.length}` }),
-          h('div', { class: 'seg', style: 'margin-bottom:8px' }, [['price', 'By price'], ['name', 'A to Z']].map(([v, t]) =>
-            h('button', { class: menuSort === v ? 'on' : '', text: t, onclick: () => { menuSort = v; renderPanel(); } })))),
+          h('div', { class: 'seg' }, [['price', 'By price'], ['name', 'A to Z']].map(([v, t]) =>
+            h('button', { class: menuSort === v ? 'on' : '', text: t, 'aria-pressed': String(menuSort === v), onclick: () => { menuSort = v; renderPanel(); } })))),
         h('div', { class: 'card list' }, items.map(it =>
           h('div', { class: 'row' },
             h('span', { class: 'grow', title: it.activity, text: it.activity }),
@@ -5237,73 +6257,102 @@
             cutSpan(it.price, r.modelId))))));
     }
 
-    body.append(h('div', null, h('h2', { text: 'Chat' }), h('div', { class: 'card' },
-      option('spamFilter', 'Hide repeated messages',
-        `The same line pasted again by the same sender is dropped.${SCE.spamHidden ? ` ${SCE.spamHidden} hidden on this page.` : ''}`),
-      SCE.settings.spamFilter && h('div', { class: 'opt' },
-        h('div', { class: 't' }, h('div', { text: 'Applies to' }), h('span', { text: 'Models run auto-posters; users paste too.' })),
-        h('div', { class: 'seg' }, [['all', 'Everyone'], ['model', 'Model only']].map(([v, t]) =>
-          h('button', { class: SCE.settings.spamScope === v ? 'on' : '', text: t, onclick: () => SCE.setSetting('spamScope', v) })))),
-      SCE.settings.spamFilter && h('div', { class: 'opt' },
-        h('div', { class: 't' }, h('div', { text: 'Show a line again after' }), h('span', { text: 'Minutes before a repeat is allowed through.' })),
-        h('input', { class: 'field', style: 'width:72px', type: 'number', min: '1', max: '240', value: String(SCE.settings.spamWindowMin),
-          'aria-label': 'Minutes before a repeat is shown again',
-          onchange: e => { const v = Number(e.target.value); if (v >= 1) SCE.setSetting('spamWindowMin', v); } })))));
+    put(body,h('div', null, h('h2', { text: 'Chat' }), h('div', { class: 'card flush' },
+      navRow('Repeated messages', SCE.settings.spamFilter ? `Hidden${SCE.spamHidden ? ` · ${SCE.spamHidden} on this page` : ''}` : 'Shown', () => { ui.tab = 'settings'; ui.page = 'chat'; renderPanel(); }))));
 
     if (SCE.isKnight()) {
       const people = Object.values(r.chatters).sort((x, y) => y.at - x.at).slice(0, 30);
-      body.append(h('div', null, h('h2', { text: 'Knight · recent chatters' }),
+      put(body,h('div', null, h('h2', { text: 'Knight · recent chatters' }),
         people.length ? h('div', { class: 'card list' }, people.map(p => {
           const muted = !!r.muted[p.id];
           return h('div', { class: 'row' },
             h('span', { class: 'grow', text: p.username }),
             muted && h('span', { class: 'pill bad', text: 'Muted' }),
-            h('button', { class: 'btn', text: muted ? 'Unmute' : 'Mute', 'aria-label': `${muted ? 'Unmute' : 'Mute'} ${p.username}`,
+            h('button', { class: 'btn small', text: muted ? 'Unmute' : 'Mute', 'aria-label': `${muted ? 'Unmute' : 'Mute'} ${p.username}`,
               onclick: e => { e.currentTarget.disabled = true; (muted ? SCE.unmute : SCE.mute)(p.id); } }));
-        })) : h('div', { class: 'muted small', text: 'Nobody has written in the chat yet.' }),
-        h('div', { class: 'small muted', style: 'margin-top:6px', text: 'Mute acts at once, with no confirmation.' })));
+        })) : h('div', { class: 'card muted small', text: 'Nobody has written in the chat yet.' }),
+        h('div', { class: 'note', text: 'Mute acts at once, with no confirmation.' })));
     }
   }
 
-  // one switch per item of a list setting (apps / extensions to hide)
+  // ---------- settings rows ----------
+  // Every control carries data-k (the storage key it writes) so the row that was
+  // just used keeps the keyboard focus across the re-render it causes.
+  function optRow(title, desc, control, onRow, cls) {
+    return h('div', { class: 'opt' + (onRow ? ' tap' : '') + (cls ? ' ' + cls : ''), onclick: onRow || null },
+      h('div', { class: 't' }, h('div', { text: title }), desc && h('span', { text: desc })),
+      control);
+  }
+  function option(key, title, desc) {
+    const on = !!SCE.settings[key];
+    return optRow(title, desc,
+      h('button', { class: 'sw', type: 'button', role: 'switch', 'aria-checked': String(on), 'aria-label': title, 'data-k': key }),
+      () => SCE.setSetting(key, !on));
+  }
+  // one switch per item of a list setting (apps / extensions / kinds to hide)
   function listOption(key, id, title, sub, forcedOn) {
     const list = SCE.settings[key] || [];
     const on = forcedOn || list.includes(id);
-    return h('div', { class: 'opt' },
-      h('div', { class: 't' }, h('div', { text: title }), sub && h('span', { text: sub })),
-      h('button', { class: 'sw', role: 'switch', 'aria-checked': String(on), 'aria-label': `Hide ${title}`, disabled: forcedOn,
-        onclick: () => SCE.setSetting(key, on ? list.filter(x => x !== id) : list.concat(id)) }));
+    return optRow(title, sub,
+      h('button', { class: 'sw', type: 'button', role: 'switch', 'aria-checked': String(on), 'aria-label': /^Hide /.test(title) ? title : `Hide ${title}`, disabled: forcedOn, 'data-k': `${key}:${id}` }),
+      forcedOn ? null : () => SCE.setSetting(key, on ? list.filter(x => x !== id) : list.concat(id)));
   }
+  function numOption(key, title, desc, o) {
+    return optRow(title, desc, h('input', { class: 'field num', type: 'number', inputMode: 'decimal', min: o.min, max: o.max, step: o.step, 'data-k': key,
+      value: o.blankZero && !SCE.settings[key] ? '' : String(SCE.settings[key]), placeholder: o.placeholder, 'aria-label': o.label || title,
+      onchange: e => { const v = Number(e.target.value); if (o.ok ? o.ok(v) : v >= 0) SCE.setSetting(key, v); else if (o.fallback != null) SCE.setSetting(key, o.fallback); } }));
+  }
+  function segOption(key, title, desc, choices) {
+    return optRow(title, desc, h('div', { class: 'seg', role: 'group', 'aria-label': title }, choices.map(([v, t]) =>
+      h('button', { type: 'button', class: SCE.settings[key] === v ? 'on' : '', text: t, 'aria-pressed': String(SCE.settings[key] === v), 'data-k': `${key}=${v}`,
+        onclick: () => SCE.setSetting(key, v) }))), null, 'wraps');
+  }
+  function navRow(title, desc, onclick, k) {
+    return h('button', { class: 'opt tap', type: 'button', 'data-k': k || null, onclick },
+      h('div', { class: 't' }, h('div', { text: title }), desc && h('span', { text: desc })), icon('chev'));
+  }
+  const group = (title, ...rows) => h('div', { class: 'sec' }, title && h('h2', { text: title }), h('div', { class: 'card flush' }, rows));
+  const note = text => h('div', { class: 'note in', text });
 
   function renderPanel() {
     if (!root) return;
     if (!ui.open) { if (panelEl) { panelEl.remove(); panelEl = null; } return; }
-    const scroll = panelEl ? panelEl.querySelector('.body').scrollTop : 0;
-    const body = h('div', { class: 'body' });
+    const key = ui.tab + '/' + (ui.page || '');
+    const oldBody = panelEl && panelEl.querySelector('.body');
+    const scroll = oldBody && panelEl.dataset.key === key ? oldBody.scrollTop : 0;
+    const active = host.shadowRoot.activeElement;
+    const focusKey = panelEl && active && panelEl.contains(active) && active.getAttribute('data-k');
+    const body = h('div', { class: 'body', role: 'tabpanel' });
     ({ tokens: tabTokens, room: tabRoom, rec: tabRec, giveaway: tabGiveaway, media: tabMedia, settings: tabSettings })[ui.tab](body);
-    const el = h('div', { class: 'panel ' + SCE.settings.dockSide, role: 'dialog', 'aria-label': 'SC Enhancer' },
-      h('div', { class: 'head' },
+    const won = SCE.lottery && SCE.lottery.won();
+    const el = h('div', { class: 'sheet ' + (SCE.settings.dockSide === 'left' ? 'left' : 'right'), role: 'dialog', 'aria-label': 'SC Enhancer', 'data-key': key },
+      h('div', { class: 'hd' },
         h('h1', { text: 'SC Enhancer' }),
-        h('button', { class: 'btn' + (SCE.settings.blur ? ' on' : ''), text: 'Blur', title: 'Blur all pictures and video (Alt+B)',
+        h('button', { class: 'btn small' + (SCE.settings.blur ? ' on' : ' quiet'), text: 'Blur', title: 'Blur all pictures and video (Alt+B)',
           'aria-pressed': String(!!SCE.settings.blur), onclick: () => SCE.privacy.toggle() }),
-        h('button', { class: 'x', text: '✕', 'aria-label': 'Close', onclick: () => togglePanel(false) })),
+        closeBtn(() => togglePanel(false), 'Close SC Enhancer')),
       h('div', { class: 'tabs', role: 'tablist' }, TABS.map(([id, label]) =>
         h('button', {
-          class: ui.tab === id ? 'on' : '', role: 'tab', 'aria-selected': String(ui.tab === id), text: label,
-          onclick: () => { ui.tab = id; renderPanel(); },
-        }))),
+          class: (ui.tab === id ? 'on' : '') + (id === 'giveaway' && won ? ' flag' : ''), role: 'tab', 'aria-selected': String(ui.tab === id), 'data-tab': id,
+          title: id === 'giveaway' && won ? 'You won the giveaway' : label,
+          onclick: () => { ui.tab = id; if (id === 'settings') ui.page = null; renderPanel(); },
+        }, icon(id), h('span', { text: label })))),
       body);
     if (panelEl) panelEl.replaceWith(el); else root.append(el);
     panelEl = el;
-    placePanel();
+    place();
     body.scrollTop = scroll;
+    if (focusKey) {
+      const f = [...el.querySelectorAll('[data-k]')].find(n => n.getAttribute('data-k') === focusKey);
+      if (f) { try { f.focus({ preventScroll: true }); } catch (e) {} }
+    }
   }
 
   // ----- Tokens tab -----
   function tabTokens(body) {
     const c = SCE.counter;
     const spent = c.spentTips + c.spentOther;
-    body.append(
+    put(body,h('div', null,
       h('div', { class: 'stats' },
         h('div', { class: 'stat hero' },
           h('div', { class: 'l', text: 'Balance' }),
@@ -5317,12 +6366,12 @@
           h('div', { class: 'l', text: 'Added' }),
           h('div', { class: 'v', text: fmt.amt(c.added) }),
           h('div', { class: 's', text: fmt.alt(c.added) }))),
-      h('div', { class: 'between small muted' },
-        h('span', { text: `Counting since ${new Date(c.since).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}` }),
-        h('button', { class: 'btn quiet', text: 'Clear', onclick: () => { SCE.count.clear(); SCE.toast('Counter cleared'); } })));
+      h('div', { class: 'between small muted', style: 'margin:8px 4px 0' },
+        h('span', { text: SCE.settings.counter ? `Counting since ${new Date(c.since).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}` : 'Counting is switched off (Settings › Money).' }),
+        h('button', { class: 'btn quiet small', text: 'Clear', title: 'Start the counter again from zero', onclick: () => { SCE.count.clear(); SCE.toast('Counter cleared'); } }))));
 
     if (spent > 0) {
-      body.append(h('div', { class: 'card list' },
+      put(body,h('div', { class: 'card list' },
         h('div', { class: 'row' }, h('span', { class: 'grow', text: 'Tips I sent' }), h('span', { class: 'num', text: fmt.amt(c.spentTips) })),
         c.spentShows > 0 && h('div', { class: 'row' }, h('span', { class: 'grow', text: 'Private / spy shows (per minute)' }), h('span', { class: 'num', text: fmt.amt(c.spentShows) })),
         h('div', { class: 'row' }, h('span', { class: 'grow', text: 'Other spending (media, …)' }), h('span', { class: 'num', text: fmt.amt(c.spentOther) }))));
@@ -5330,31 +6379,31 @@
 
     // current room first, then the rest by total
     const cur = SCE.currentModelId && c.models[SCE.currentModelId];
-    if (cur) body.append(roomCard(SCE.currentModelId, cur, true));
+    if (cur) put(body,roomCard(SCE.currentModelId, cur, true));
     const others = Object.entries(c.models)
       .filter(([id, m]) => id !== String(SCE.currentModelId) && m.room > 0)
       .sort((a, b) => (b[1].mine - a[1].mine) || (b[1].room - a[1].room));
     if (others.length) {
-      body.append(h('div', null, h('h2', { text: 'Other rooms' }),
+      put(body,h('div', null, h('h2', { text: 'Other rooms' }),
         h('div', { class: 'card list' }, others.slice(0, 25).map(([id, m]) =>
           h('div', { class: 'row' },
-            h('span', { class: 'grow', text: m.name || `Model ${id}` }),
+            h('button', { class: 'btn link grow', title: 'Performer page', onclick: () => SCE.ui.openPerformer(id, m.name) }, h('span', { class: 'grow', style: 'overflow:hidden;text-overflow:ellipsis', text: m.name || `Model ${id}` })),
             m.mine > 0 && h('span', { class: 'sub', text: `me ${fmt.amt(m.mine)}` }),
             h('span', { class: 'num', text: fmt.amt(m.room) }))))));
     }
 
     if (c.log.length) {
       const label = { tip: 'Tip sent', other: 'Other spending', added: 'Added', show: 'Show minute', showStart: 'Show started', showEnd: 'Show ended', awayStart: 'She went private', awayEnd: 'Her private ended (est.)' };
-      body.append(h('div', null, h('h2', { text: 'Recent' }),
+      put(body,h('div', null, h('h2', { text: 'Recent' }),
         h('div', { class: 'card list' }, c.log.slice(0, 12).map(e =>
           h('div', { class: 'row' },
-            h('span', { class: 'grow' }, label[e.kind] || e.kind,
-              e.modelId ? ` · ${(c.models[e.modelId] && c.models[e.modelId].name) || SCE.modelNames[e.modelId] || e.modelId}` : ''),
-            e.showType ? h('span', { class: 'sub', text: fmt.showName(e.showType) + (e.sec ? ` · ${fmt.clock(e.sec)}` : '') }) : null,
-            h('span', { class: 'sub', text: timeAgo(e.t) }),
+            h('span', { class: 'grow stack' },
+              h('span', null, label[e.kind] || e.kind,
+                e.modelId ? ` · ${(c.models[e.modelId] && c.models[e.modelId].name) || SCE.modelNames[e.modelId] || e.modelId}` : ''),
+              h('span', { class: 'sub', text: (e.showType ? fmt.showName(e.showType) + (e.sec ? ` · ${fmt.clock(e.sec)}` : '') + ' · ' : '') + timeAgo(e.t) })),
             h('span', { class: 'num', text: /Start$/.test(e.kind) ? '' : e.kind === 'awayEnd' ? '~' + fmt.amt(e.amount) : (e.kind === 'added' ? '+' : '−') + fmt.amt(e.amount) }))))));
     } else if (!cur && !others.length) {
-      body.append(h('div', { class: 'muted', text: 'Nothing counted yet. Open a room and tips will add up here, and stay after a reload.' }));
+      put(body,emptyState('Nothing counted yet', 'Open a room and tips add up here. The numbers stay after a reload.'));
     }
   }
 
@@ -5364,40 +6413,57 @@
     return c ? h('span', { class: 'cut', title: `What she keeps (${SCE.share(modelId).pct}%)`, text: '→ ' + c }) : null;
   }
 
+  // Two-step reset of one model's earnings (tips, tippers, shows, estimates).
+  function resetModelBtn(id, name) {
+    let armed = 0;
+    const b = h('button', { class: 'btn quiet small', text: 'Reset', title: `Start ${name || 'her'} numbers again from zero`, onclick: () => {
+      if (!armed) {
+        b.textContent = 'Sure? Reset';
+        armed = setTimeout(() => { armed = 0; b.textContent = 'Reset'; }, 3000);
+        return;
+      }
+      clearTimeout(armed); armed = 0;
+      SCE.count.resetModel(id);
+      SCE.toast(`${name || 'Her'} numbers reset`);
+    } });
+    return b;
+  }
+
   function roomCard(id, m, current) {
     const top = Object.values(m.tippers).sort((a, b) => b.a - a.a).slice(0, 5);
     const max = top.length ? top[0].a : 1;
     const sh0 = SCE.share(id), sh = SCE.settings.showShares && sh0.studio ? sh0 : null;
+    const cell = (l, v, cls) => h('div', null, h('div', { class: 'small muted', text: l }), h('div', { class: 'num' + (cls ? ' ' + cls : ''), text: v }));
     return h('div', null,
       h('div', { class: 'between' },
         h('h2', { text: current ? `This room · ${m.name || id}` : (m.name || id) }),
-        h('button', { class: 'btn quiet small', text: 'Performer page', onclick: () => SCE.ui.openPerformer(id, m.name) })),
+        h('span', { style: 'display:flex;gap:6px;flex:0 0 auto;align-items:center' },
+          resetModelBtn(id, m.name),
+          h('button', { class: 'btn quiet small', text: 'Performer page', onclick: () => SCE.ui.openPerformer(id, m.name) }))),
       h('div', { class: 'card' },
         h('div', { class: 'stats' },
-          h('div', null, h('div', { class: 'small muted', text: 'Room tips' }), h('div', { class: 'num', text: fmt.amt(m.room) })),
-          h('div', null, h('div', { class: 'small muted', text: 'Tips' }), h('div', { class: 'num', text: String(m.count) })),
-          h('div', null, h('div', { class: 'small muted', text: 'From me' }), h('div', { class: 'num', text: fmt.amt(m.mine) }))),
+          cell('Room tips', fmt.amt(m.room)), cell('Tips', String(m.count)), cell('From me', fmt.amt(m.mine))),
         (m.showSec || m.showTokens || (SCE.counter.show && String(SCE.counter.show.modelId) === String(id))) ? (() => {
           const live = SCE.counter.show && String(SCE.counter.show.modelId) === String(id) ? SCE.counter.show : null;
           const sec = (m.showSec || 0) + (live ? SCE.showElapsed() : 0);
           const tokens = (m.showTokens || 0) + (live && !live.tokens ? SCE.showCost().tokens : 0);
-          return h('div', { class: 'stats', style: 'margin-top:8px' },
-            h('div', null, h('div', { class: 'small muted', text: live ? `${fmt.showName(live.type)} · running` : 'Shows with me' }), h('div', { class: 'num', text: fmt.clock(sec) })),
-            h('div', null, h('div', { class: 'small muted', text: 'Per minute' }), h('div', { class: 'num', text: live && live.rate ? fmt.amt(live.rate) : (m.shows || []).length && m.shows[m.shows.length - 1].rate ? fmt.amt(m.shows[m.shows.length - 1].rate) : '–' })),
-            h('div', null, h('div', { class: 'small muted', text: 'Paid' }), h('div', { class: 'num', text: (live && !live.tokens && tokens ? '~' : '') + fmt.amt(tokens) })));
+          return h('div', { class: 'stats in' },
+            cell(live ? `${fmt.showName(live.type)} · running` : 'Shows with me', fmt.clock(sec)),
+            cell('Per minute', live && live.rate ? fmt.amt(live.rate) : (m.shows || []).length && m.shows[m.shows.length - 1].rate ? fmt.amt(m.shows[m.shows.length - 1].rate) : '–'),
+            cell('Paid', (live && !live.tokens && tokens ? '~' : '') + fmt.amt(tokens)));
         })() : null,
         (m.awaySec || SCE.away(id)) ? (() => {
           const a = SCE.away(id);
           const sec = (m.awaySec || 0) + (a ? a.sec : 0), est = (m.awayEst || 0) + (m.awaySpyEst || 0) + (a ? a.est + a.spyEst : 0);
-          return h('div', { class: 'stats', style: 'margin-top:8px' },
-            h('div', null, h('div', { class: 'small muted', text: a ? `${fmt.showName(a.type)} with someone · running` : 'Privates with others' }), h('div', { class: 'num', text: fmt.clock(sec) })),
-            h('div', null, h('div', { class: 'small muted', text: 'Shows' }), h('div', { class: 'num', text: String((m.privates || []).length + (a ? 1 : 0)) })),
-            h('div', null, h('div', { class: 'small muted', text: 'She earned (est.)' }), h('div', { class: 'num', text: '~' + fmt.amt(est) })));
+          return h('div', { class: 'stats in' },
+            cell(a ? `${fmt.showName(a.type)} with someone · running` : 'Privates with others', fmt.clock(sec)),
+            cell('Shows', String((m.privates || []).length + (a ? 1 : 0))),
+            cell('She earned (est.)', '~' + fmt.amt(est)));
         })() : null,
-        sh ? h('div', { class: 'stats', style: 'margin-top:8px' },
-          h('div', null, h('div', { class: 'small muted', text: 'Site pays out' }), h('div', { class: 'num', text: fmt.dollars(m.room) })),
-          h('div', null, h('div', { class: 'small muted', text: `${(sh.name || 'She').split(/\s/)[0]} keeps (${sh.pct}%)` }), h('div', { class: 'num cut', text: fmt.cut(m.room, id) })),
-          h('div', null, h('div', { class: 'small muted', text: 'Of your tips' }), h('div', { class: 'num cut', text: fmt.cut(m.mine, id) }))) : null,
+        sh ? h('div', { class: 'stats in' },
+          cell('Site pays out', fmt.dollars(m.room)),
+          cell(`${(sh.name || 'She').split(/\s/)[0]} keeps (${sh.pct}%)`, fmt.cut(m.room, id), 'cut'),
+          cell('Of your tips', fmt.cut(m.mine, id), 'cut')) : null,
         top.length ? h('div', { class: 'list', style: 'margin-top:10px' }, top.map(t =>
           h('div', { class: 'row' },
             h('span', { class: 'grow', style: 'flex:0 0 38%', text: t.n }),
@@ -5413,28 +6479,26 @@
     const mass = IN.items.filter(i => i.mass);
     const unreadMass = mass.filter(i => i.unread > 0);
     const unreadReal = IN.items.filter(i => !i.mass && i.unread > 0);
-    body.append(h('div', null, h('h2', { text: 'Bulk messages' }), h('div', { class: 'card' },
-      h('div', { class: 'small muted', style: 'margin-bottom:8px',
-        text: 'Models send the same line to everyone at once. The site marks those, so they can be kept out of your inbox and off the unread badge. Messages written to you personally are never touched.' }),
+    const cell = (l, v, s) => h('div', { class: 'stat' }, h('div', { class: 'l', text: l }), h('div', { class: 'v', text: v }), h('div', { class: 's', text: s || ' ' }));
+    put(body,h('div', null, h('h2', { text: 'Bulk messages' }),
       IN.at ? h('div', { class: 'stats', style: 'margin-bottom:8px' },
-        h('div', null, h('div', { class: 'small muted', text: 'Bulk' }), h('div', { class: 'num', text: String(mass.length) }),
-          unreadMass.length ? h('div', { class: 'small muted', text: `${unreadMass.length} unread` }) : null),
-        h('div', null, h('div', { class: 'small muted', text: 'Real conversations' }), h('div', { class: 'num', text: String(IN.items.length - mass.length) }),
-          unreadReal.length ? h('div', { class: 'small muted', text: `${unreadReal.length} unread` }) : null),
-        h('div', null, h('div', { class: 'small muted', text: 'Marked read' }), h('div', { class: 'num', text: String(IN.cleared) }))) : null,
-      option('hideMassMessages', 'Hide them from the inbox', 'They disappear from the conversation list and stop counting towards the unread badge.'),
-      SCE.settings.hideMassMessages && option('hideMassOnlyTalk', 'Keep anyone you have talked with',
-        'Only conversations that hold nothing but adverts are hidden. Each one is read once to find out, and the answer is remembered.'),
-      option('hideMassInThread', 'Hide them inside a conversation too', 'The adverts between your real lines go, pictures included. They stay in the gallery.'),
-      option('markMassRead', 'Mark them read for me', 'Checked when a page loads and every five minutes. Only when no real message is unread does it use the site\'s "mark everything read"; otherwise each bulk conversation is read on its own.'),
-      h('div', { style: 'display:flex;gap:8px;margin-top:10px;align-items:center;flex-wrap:wrap' },
-        h('button', { class: 'btn primary', text: IN.busy ? 'Working…' : 'Mark bulk messages read', disabled: !!IN.busy,
+        cell('Bulk', String(mass.length), unreadMass.length ? `${unreadMass.length} unread` : ''),
+        cell('Real talk', String(IN.items.length - mass.length), unreadReal.length ? `${unreadReal.length} unread` : ''),
+        cell('Marked read', String(IN.cleared))) : null,
+      h('div', { class: 'card flush' },
+        option('hideMassMessages', 'Hide them from the inbox', 'Off the conversation list and the unread badge.'),
+        SCE.settings.hideMassMessages && option('hideMassOnlyTalk', 'Keep anyone you have talked with', 'Only conversations that hold nothing but adverts are hidden.'),
+        option('hideMassInThread', 'Hide them inside conversations', 'Adverts between your real lines go. They stay in the gallery.'),
+        option('markMassRead', 'Mark them read for me', 'On page load and every five minutes. Real messages are never touched.'),
+        note('Models send the same line to everyone at once. The site marks those, so they can be kept apart from messages written to you.')),
+      h('div', { class: 'acts', style: 'margin-top:8px' },
+        h('button', { class: 'btn primary', text: IN.busy ? 'Working…' : 'Mark bulk read', disabled: !!IN.busy,
           onclick: () => SCE.inbox.clearMass(true) }),
         h('button', { class: 'btn quiet', text: 'Check inbox', disabled: !!IN.busy, onclick: () => SCE.inbox.rescan() }),
         h('button', { class: 'btn quiet', text: 'Sort the bulk ones', title: 'Read each bulk conversation once to see whether it holds any real talk',
           disabled: !!IN.busy, onclick: () => SCE.inbox.classify(200) }),
         h('button', { class: 'btn quiet', text: 'Remove conversations…', onclick: () => setView('purge') })),
-      IN.note ? h('div', { class: 'small muted', style: 'margin-top:8px', text: IN.note }) : null)));
+      IN.note ? h('div', { class: 'note', text: IN.note }) : null));
   }
 
   // ----- the VR feed, watched on a flat screen -----
@@ -5450,15 +6514,15 @@
     vrVideo = h('video', { playsInline: true, muted: false, autoplay: true, controls: false, class: 'vrvid' });
     vrVideo.muted = false;
     vrCanvas = h('canvas', { class: 'vrcanvas' });
-    const note = h('div', { class: 'status' });
-    const modeBtn = (m, label) => h('button', { class: 'btn' + (vrState.mode === m ? ' on' : ''), text: label,
+    const note = h('div', { class: 'status', text: vrState.note });
+    const modeBtn = (m, label) => h('button', { class: 'btn' + (vrState.mode === m ? ' on' : ''), text: label, 'data-mode': m,
       onclick: () => { vrState.mode = m; renderVr(); } });
     viewEl = h('div', { class: 'full vrfull', role: 'dialog', 'aria-label': 'VR stream' },
       h('div', { class: 'tools' }, h('h1', { text: who ? `${who} · VR` : 'VR stream' }),
+        h('span', { class: 'sp' }),
         modeBtn('look', 'Look around'), modeBtn('flat', 'Flat'),
         h('button', { class: 'btn quiet', text: 'Recentre', onclick: () => { vrState.yaw = 0; vrState.pitch = 0; } }),
-        h('span', { class: 'sp' }),
-        h('button', { class: 'x', text: '✕', 'aria-label': 'Close', onclick: () => setView(null) })),
+        closeBtn(() => setView(null), 'Close the VR view')),
       note,
       h('div', { class: 'vrstage' }, vrVideo, vrCanvas));
     root.append(viewEl);
@@ -5478,6 +6542,7 @@
       let ok = false;
       try { ok = (await fetch(urls[i], { method: 'GET', credentials: 'include' })).ok; } catch (e) { ok = false; }
       if (!ok) continue;
+      if (ui.view !== 'vr' || !vrVideo) return;
       vrHls = SCE.mouflon.player(vrVideo, urls[i]);
       if (!vrHls) { note.textContent = 'This browser cannot play the stream here.'; return; }
       try {
@@ -5575,9 +6640,10 @@
     vrCanvas.hidden = !look;
     vrVideo.hidden = look;
     vrVideo.controls = !look;
-    for (const b of viewEl.querySelectorAll('.tools .btn')) {
-      const want = b.textContent === 'Look around' ? 'look' : b.textContent === 'Flat' ? 'flat' : null;
-      if (want) b.classList.toggle('on', vrState.mode === want);
+    for (const b of viewEl.querySelectorAll('.tools .btn[data-mode]')) {
+      const on = vrState.mode === b.getAttribute('data-mode');
+      b.classList.toggle('on', on);
+      b.setAttribute('aria-pressed', String(on));
     }
     cancelAnimationFrame(vrRaf);
     if (!look) return;
@@ -5624,7 +6690,7 @@
     purgeEl = h('div', { class: 'body' });
     viewEl = h('div', { class: 'full', role: 'dialog', 'aria-label': 'Remove conversations' },
       h('div', { class: 'tools' }, h('h1', { text: 'Remove conversations' }), h('span', { class: 'sp' }),
-        h('button', { class: 'x', text: '✕', 'aria-label': 'Close', onclick: () => setView(null) })),
+        closeBtn(() => setView(null))),
       purgeEl);
     root.append(viewEl);
     const IN = SCE.inbox;
@@ -5643,23 +6709,27 @@
     const items = IN.items.slice().sort((a, b) => String(b.at).localeCompare(String(a.at)));
     const going = items.filter(i => !purgeKeep.has(i.peerId));
     const setAll = (fn) => { purgeKeep = new Set(items.filter(fn).map(i => i.peerId)); purgeArmed = false; renderPurge(); };
+    const scroll = purgeEl.scrollTop;
     purgeEl.textContent = '';
-    purgeEl.append(
+    put(purgeEl,
       h('div', { class: 'card' },
-        h('div', { class: 'small', text: 'Tick what to keep. Everything left unticked is removed from your inbox on the site, and that cannot be undone.' }),
+        h('div', { text: 'Switch on what to keep. Everything left off is removed from your inbox on the site, and that cannot be undone.' }),
         h('div', { class: 'small muted', style: 'margin-top:6px', text: `${items.length} conversation${items.length === 1 ? '' : 's'} loaded${IN.items.length >= 200 ? ' (the newest 200)' : ''}. Bulk conversations that were sorted show what they hold; the rest show their last message.` }),
-        h('div', { style: 'display:flex;gap:8px;margin-top:10px;flex-wrap:wrap' },
+        h('div', { class: 'acts', style: 'margin-top:10px' },
           h('button', { class: 'btn quiet small', text: 'Keep everything', onclick: () => setAll(() => true) }),
           h('button', { class: 'btn quiet small', text: 'Keep only real talk', onclick: () => setAll(i => SCE.inbox.verdict(i.peerId) !== 'ads' && !i.mass) }),
           h('button', { class: 'btn quiet small', text: 'Keep nothing', onclick: () => setAll(() => false) }),
           h('button', { class: 'btn quiet small', text: 'Keep only the ones still around',
-            title: 'Unticks everyone whose account is gone or who has not been on in a year',
+            title: 'Switches off everyone whose account is gone or who has not been on in a year',
             onclick: () => setAll(i => { const s = SCE.inbox.statusOf(i.peerId); const n = SCE.inbox.nameOf(i.peerId);
               if (n === '(account gone)') return false;
               if (s && s.at && (Date.now() / 1000 - s.at) > 365 * 86400) return false;
               return true; }) }),
           h('button', { class: 'btn quiet small', text: 'Load more names', disabled: !!IN.busy, onclick: () => SCE.inbox.loadNames() }))),
-      h('div', { class: 'card list', style: 'max-height:none' }, items.map(i => {
+      !items.length ? h('div', { class: 'card' }, IN.busy
+        ? h('div', { class: 'busy' }, h('span', { class: 'spin' }), 'Reading your inbox…')
+        : emptyState('No conversations', 'Your inbox is empty, or the site did not answer. Close this and try Check inbox.')) : null,
+      items.length ? h('div', { class: 'card list' }, items.map(i => {
         const keep = purgeKeep.has(i.peerId);
         const v = SCE.inbox.verdict(i.peerId);
         const name = SCE.inbox.nameOf(i.peerId);
@@ -5674,26 +6744,28 @@
           : st && st.live ? { text: 'live now', cls: ' good' }
           : st && /off/i.test(st.status) ? { text: since ? `last on ${since}` : 'offline', cls: since && /year|months/.test(since) ? ' bad' : '' }
           : st ? { text: st.status, cls: '' } : null;
-        return h('div', { class: 'row' },
-          h('button', { class: 'sw', role: 'switch', 'aria-checked': String(keep), 'aria-label': `Keep ${name || 'this conversation'}`,
-            onclick: () => { if (keep) purgeKeep.delete(i.peerId); else purgeKeep.add(i.peerId); purgeArmed = false; renderPurge(); } }),
-          h('span', { class: 'grow' },
+        const flip = () => { if (keep) purgeKeep.delete(i.peerId); else purgeKeep.add(i.peerId); purgeArmed = false; renderPurge(); };
+        return h('div', { class: 'row rwrap', style: 'cursor:pointer', onclick: e => { if (!e.target.closest('a')) flip(); } },
+          h('button', { class: 'sw', type: 'button', role: 'switch', 'aria-checked': String(keep), 'aria-label': `Keep ${name || 'this conversation'}` }),
+          h('span', { class: 'grow stack', style: 'flex:1 1 140px' },
             name && !gone
-              ? h('a', { href: (SCE.site || '') + '/' + encodeURIComponent(name), target: '_blank', rel: 'noopener', style: 'color:inherit', text: name })
+              ? h('span', { text: name })
               : h('span', { class: gone ? 'muted' : '', text: gone ? 'account gone' : '…' }),
-            h('span', { class: 'sub', text: '  ' + (i.body || '').slice(0, 40) })),
-          i.unread ? h('span', { class: 'pill warn', text: 'unread' }) : null,
-          life ? h('span', { class: 'pill' + life.cls, text: life.text }) : null,
-          h('span', { class: 'pill' + (v === 'ads' ? '' : v === 'talk' ? ' good' : ''), text: v === 'ads' ? 'adverts only' : v === 'talk' ? 'has talk' : i.mass ? 'bulk' : 'talk' }));
-      })),
+            h('span', { class: 'sub', text: (i.body || '').slice(0, 60) })),
+          h('span', { class: 'acts fit' },
+            name && !gone ? h('a', { class: 'btn quiet small', href: (SCE.site || '') + '/' + encodeURIComponent(name), target: '_blank', rel: 'noopener', title: `Open ${name}'s room`, 'aria-label': `Open ${name}'s room`, text: 'Room ↗' }) : null,
+            i.unread ? h('span', { class: 'pill warn', text: 'unread' }) : null,
+            life ? h('span', { class: 'pill' + life.cls, text: life.text }) : null,
+            h('span', { class: 'pill' + (v === 'ads' ? '' : v === 'talk' ? ' good' : ''), text: v === 'ads' ? 'adverts only' : v === 'talk' ? 'has talk' : i.mass ? 'bulk' : 'talk' })));
+      })) : null,
       h('div', { class: 'card' },
         going.length
           ? h('div', null,
-              h('div', { class: purgeArmed ? 'small' : 'small muted', text: purgeArmed
+              h('div', { class: purgeArmed ? '' : 'muted', text: purgeArmed
                 ? `This removes ${going.length} conversation${going.length === 1 ? '' : 's'} from your inbox on the site. It cannot be undone.`
                 : `${going.length} conversation${going.length === 1 ? '' : 's'} would be removed.` }),
-              h('div', { style: 'display:flex;gap:8px;margin-top:10px' },
-                h('button', { class: 'btn ' + (purgeArmed ? 'primary' : ''), disabled: !!IN.busy,
+              h('div', { class: 'acts', style: 'margin-top:10px' },
+                h('button', { class: 'btn ' + (purgeArmed ? 'danger' : ''), disabled: !!IN.busy,
                   text: IN.busy ? 'Working…' : purgeArmed ? `Yes, remove ${going.length}` : `Remove ${going.length}…`,
                   onclick: async () => {
                     if (!purgeArmed) { purgeArmed = true; renderPurge(); return; }
@@ -5702,8 +6774,9 @@
                     renderPurge();
                   } }),
                 purgeArmed ? h('button', { class: 'btn quiet', text: 'Cancel', onclick: () => { purgeArmed = false; renderPurge(); } }) : null))
-          : h('div', { class: 'small muted', text: 'Everything is ticked, so nothing would be removed.' }),
+          : h('div', { class: 'muted', text: 'Everything is switched on, so nothing would be removed.' }),
         IN.note ? h('div', { class: 'small muted', style: 'margin-top:8px', text: IN.note }) : null));
+    purgeEl.scrollTop = scroll;
   }
 
   // ----- Giveaway tab -----
@@ -5711,7 +6784,8 @@
     const L = SCE.lottery;
     const v = L ? L.view() : null;
     if (!v || !v.cur) {
-      body.append(h('div', { class: 'muted', text: 'No giveaway seen yet. It is checked every minute while a Stripchat tab is open.' }));
+      put(body,emptyState('No giveaway seen yet', 'It is checked every minute, here and by the extension in the background.',
+        L && h('button', { class: 'btn quiet', text: 'Check now', onclick: () => L.poll() })));
     } else {
       const { cur, rec, entered } = v;
       const now = Date.now();
@@ -5722,30 +6796,39 @@
       else if (entered) pill = h('span', { class: 'pill good', text: 'Entered' });
       else if (entered === false && open) pill = h('span', { class: 'pill bad', text: 'Not entered' });
       else pill = h('span', { class: 'pill', text: open ? 'Open' : 'Closed' });
-      body.append(h('div', { class: 'card' },
-        h('div', { class: 'between' }, h('b', { text: `Giveaway #${cur.id}` }), pill),
-        h('div', { class: 'list', style: 'margin-top:8px' },
+      put(body,h('div', null,
+        h('div', { class: 'between' }, h('h2', { text: `Giveaway #${cur.id}` }), pill),
+        h('div', { class: 'card list' },
           h('div', { class: 'row' }, h('span', { class: 'grow muted', text: 'Entries close' }), h('span', { text: clock(cur.applyEndedAt) })),
           h('div', { class: 'row' }, h('span', { class: 'grow muted', text: 'Claim before' }), h('span', { text: clock(cur.claimEndedAt) })),
           h('div', { class: 'row' }, h('span', { class: 'grow muted', text: 'Winners drawn' }), h('span', { text: String((cur.winnerIds || []).length) }))),
-        h('div', { style: 'display:flex;gap:8px;margin-top:10px' },
+        h('div', { class: 'acts', style: 'margin-top:8px' },
           h('button', { class: 'btn primary', text: 'Enter now', disabled: !open || entered === true, onclick: () => L.enter(true) }),
           h('button', { class: 'btn', text: 'Claim prize', disabled: !v.won || rec.claimed, onclick: () => L.claim(true) }),
           h('button', { class: 'btn quiet', text: 'Check', onclick: () => L.poll() }))));
     }
-    body.append(h('div', { class: 'card' },
-      option('lotteryAutoClaim', 'Claim the prize automatically', 'If you win, the prize is claimed right away, before the claim window closes.'),
-      option('lotteryAutoEnter', 'Enter every giveaway automatically', 'Joins each new giveaway as soon as it is seen.'),
-      option('lotteryBackground', 'Keep going with no Stripchat tab open', 'The extension itself checks every minute while the browser runs, enters and claims for you. In Edge settings → System, turn on "Continue running background extensions and apps when Microsoft Edge is closed" to keep it going after closing the windows.'),
-      (() => {
-        const b = SCE.bgLottery;
-        const line = h('div', { class: 'small muted', style: 'margin-top:8px', text: b ? `Background service: ${b.note || '…'} · last check ${timeAgo(b.at)}` : 'Background service: not run yet (it starts a few seconds after the browser does).' });
-        return h('div', null, line, h('button', { class: 'btn quiet small', style: 'margin-top:6px', text: 'Run now', onclick: () => {
+    const b = SCE.bgLottery;
+    put(body,group('Automatic',
+      option('lotteryAutoEnter', 'Enter every giveaway', 'Joins each new giveaway as soon as it is seen.'),
+      option('lotteryAutoClaim', 'Claim the prize', 'If you win, it is claimed before the claim window closes.'),
+      option('lotteryBackground', 'Keep going with no Stripchat tab open', 'The extension checks every minute while the browser runs.'),
+      optRow('Background service', b ? `${b.note || '…'} · last check ${timeAgo(b.at)}` : 'Not run yet. It starts a few seconds after the browser does.',
+        h('button', { class: 'btn quiet small', text: 'Run now', onclick: () => {
           try { SCE.ext.runtime.sendMessage({ type: 'lotteryTick' }, r => { SCE.bgLottery = r || SCE.bgLottery; schedule('panel'); }); } catch (e) {}
-        } }));
-      })()));
+        } })),
+      note('To keep it running after the last window closes, turn on "Continue running background extensions and apps when Microsoft Edge is closed" in Edge settings › System.')));
+    // what was done and what failed, from the background and from open tabs (newest first)
+    const log = b && Array.isArray(b.log) ? b.log.slice(-8).reverse() : [];
+    if (log.length) {
+      put(body,h('div', null, h('h2', { text: 'Activity' }),
+        h('div', { class: 'card list' }, log.map(l =>
+          h('div', { class: 'row' },
+            h('span', { class: 'grow', text: l.n > 1 ? `${l.text} (×${l.n})` : l.text }),
+            h('span', { class: 'sub', text: timeAgo(l.at) }),
+            l.bad ? h('span', { class: 'pill bad', text: 'Failed' }) : null)))));
+    }
     if (v && v.history.length) {
-      body.append(h('div', null, h('h2', { text: 'History' }),
+      put(body,h('div', null, h('h2', { text: 'History' }),
         h('div', { class: 'card list' }, v.history.map(r =>
           h('div', { class: 'row' },
             h('span', { class: 'grow', text: `#${r.id}` }),
@@ -5754,218 +6837,230 @@
     }
   }
 
-  // ----- Media tab -----
+  // ----- Inbox tab: this conversation's media, and bulk messages -----
   function tabMedia(body) {
-    inboxCard(body);
     const s = SCE.media.state;
     if (!s.peerId) {
-      body.append(h('div', { class: 'muted', text: 'Open a private conversation and its photos and videos are collected here.' }));
-      return;
+      put(body,h('div', null, h('h2', { text: 'Conversation media' }),
+        h('div', { class: 'card muted small', text: 'Open a private conversation and its photos and videos are collected here.' })));
+    } else {
+      const all = [...s.items.values()];
+      const vids = all.filter(i => i.type === 'video');
+      const trailers = vids.filter(i => !i.stream && i.trailer).length;
+      const who = (SCE.inbox && SCE.inbox.nameOf && SCE.inbox.nameOf(s.peerId)) || SCE.modelNames[s.peerId] || '';
+      const cell = (l, v, sub) => h('div', { class: 'stat' }, h('div', { class: 'l', text: l }), h('div', { class: 'v', text: v }), h('div', { class: 's', text: sub || ' ' }));
+      put(body,h('div', null,
+        h('div', { class: 'between' }, h('h2', { text: who ? `Conversation media · ${who}` : 'Conversation media' }),
+          h('button', { class: 'btn primary small', text: 'Open gallery', onclick: () => setView('gallery') })),
+        h('div', { class: 'stats', style: 'margin-top:8px' },
+          cell('Videos', String(vids.length), trailers ? `${trailers} as trailer` : ''),
+          cell('Photos', String(all.length - vids.length)),
+          cell('History', s.done ? 'Complete' : s.crawling ? 'Loading' : 'Partial'))));
     }
-    const all = [...s.items.values()];
-    const vids = all.filter(i => i.type === 'video');
-    const trailers = vids.filter(i => !i.stream && i.trailer).length;
-    body.append(h('div', { class: 'card' },
-      h('div', { class: 'stats' },
-        h('div', null, h('div', { class: 'small muted', text: 'Videos' }), h('div', { class: 'num', text: String(vids.length) }),
-          trailers ? h('div', { class: 'small muted', text: `${trailers} as trailer` }) : null),
-        h('div', null, h('div', { class: 'small muted', text: 'Photos' }), h('div', { class: 'num', text: String(all.length - vids.length) })),
-        h('div', null, h('div', { class: 'small muted', text: 'History' }), h('div', { class: 'num', text: s.done ? 'Complete' : s.crawling ? 'Loading' : 'Partial' }))),
-      h('div', { style: 'display:flex;gap:8px;margin-top:12px' },
-        h('button', { class: 'btn primary', text: 'Open gallery', onclick: () => setView('gallery') }))));
+    inboxCard(body);
   }
 
-  // ----- Settings tab -----
-  function option(key, title, desc) {
-    const on = !!SCE.settings[key];
-    return h('div', { class: 'opt' },
-      h('div', { class: 't' }, h('div', { text: title }), desc && h('span', { text: desc })),
-      h('button', {
-        class: 'sw', role: 'switch', 'aria-checked': String(on), 'aria-label': title,
-        onclick: () => SCE.setSetting(key, !on),
-      }));
+  // ----- Settings tab: a list of pages, one page at a time -----
+  const PAGES = [
+    ['money', 'Money and counter', 'Dollars or tokens, rates, spending alert', pageMoney],
+    ['performers', 'Performers', 'Who is independent and who is with a studio', pagePerformers],
+    ['player', 'Player and VR', 'Quality, reconnecting, VR views, watermark', pagePlayer],
+    ['lists', 'Lists and filters', 'Age range, kinds to hide, ordering, previews', pageLists],
+    ['chat', 'Chat', 'Repeated messages, translation, cards and banners', pageChat],
+    ['alerts', 'Messages and notifications', 'Alerts and what reaches the bell', pageAlerts],
+    ['apps', 'Room apps and extensions', 'Bots, games and toy controls to hide', pageApps],
+    ['privacy', 'Privacy', 'Blur, tracking', pagePrivacy],
+    ['general', 'General', 'Language, crash reload, panel side, shortcuts', pageGeneral],
+  ];
+  function tabSettings(body) {
+    const page = PAGES.find(p => p[0] === ui.page);
+    if (!page) {
+      put(body,h('div', { class: 'card flush' }, PAGES.map(([id, title, desc]) =>
+        navRow(title, desc, () => { ui.page = id; renderPanel(); }, 'page:' + id))));
+      return;
+    }
+    put(body,h('div', { class: 'crumb' },
+      h('button', { class: 'x', type: 'button', 'aria-label': 'Back to Settings', title: 'Back to Settings', 'data-k': 'page:back', onclick: () => { ui.page = null; renderPanel(); } }, icon('back')),
+      h('h1', { text: page[1] })));
+    page[3](body);
+  }
+
+  function pageMoney(body) {
+    put(body,
+      group('Amounts',
+        option('showUsd', 'Show dollars', 'Amounts in this panel in dollars instead of tokens.'),
+        option('convertSite', 'Convert on the site too', 'Tip menus, chat tips and prices show their dollar value.'),
+        segOption('tokenView', 'Which side of the token', 'Payout is what she receives, cost is what you pay.', [['payout', 'Payout'], ['cost', 'My cost']]),
+        numOption('tokenUsd', 'Payout per token', 'US dollars the model is paid for one token.', { min: '0.001', step: '0.005', ok: v => v > 0, label: 'Payout per token in US dollars' }),
+        numOption('tokenCostUsd', 'Your cost per token', 'The package you usually buy: price ÷ tokens.', { min: '0.001', step: '0.005', ok: v => v > 0 })),
+      group('Counter',
+        option('counter', 'Count tokens', 'Keeps balance, spending and room tips across reloads.'),
+        option('autoClearOnLoad', 'Start fresh on every page load', 'Clears the counter each time a Stripchat page loads.'),
+        numOption('budgetUsd', 'Spending alert', 'Warns past this many dollars spent. 0 turns it off.', { min: '0', step: '5', label: 'Spending alert in US dollars' }),
+        option('privateTimer', 'Timer during private shows', 'Time and cost so far, on the player.')));
   }
 
   // The local performer list (independent / studio + percent), same table as
   // in the Income tab.
-  function sharesCard() {
-    return h('div', null, h('h2', { text: 'Performers' }), h('div', { class: 'card' },
-      option('showShares', 'Show what she keeps next to prices', 'For studio models: tip menu prices, private rates and room tips show payout → her cut.'),
-      h('div', { class: 'perf', style: 'padding:0;gap:0' }, SCE.performer.performersTable(SCE.currentModelId, true))));
+  function pagePerformers(body) {
+    put(body,
+      group(null, option('showShares', 'Show what she keeps', 'For studio models, prices and room tips show payout → her cut.')),
+      h('div', { class: 'perf inpanel' }, SCE.performer.performersTable(SCE.currentModelId, true)));
   }
 
+  function pagePlayer(body) {
+    put(body,
+      group('Stream',
+        option('maxQuality', 'Always the largest picture', 'Smaller sizes are taken out of the stream.'),
+        option('videoHud', 'Stream health and controls', 'Readout on the player with speed, pop-out, screenshot and picture adjustments.'),
+        option('videoAutoRecover', 'Reconnect automatically', 'A stalled stream is nudged, then reopened. No reload.'),
+        option('videoReloadLastResort', 'Reload as a last resort', 'After about 75 seconds without data.'),
+        option('hideWatermark', 'Hide the watermark', 'The site logo over the picture, in your view only.')),
+      group('VR rooms',
+        option('ownPlayer', 'VR views in the player', 'Adds both eyes, one eye and look-around buttons to the player.'),
+        SCE.settings.ownPlayer && option('vrLookDefault', 'Start unwrapped', 'VR rooms open in the look-around view.'),
+        option('vrTakeover', 'Open VR feeds here', 'The VR button shows the feed on this screen instead of the headset notice.'),
+        note('A VR room sends a second feed, up to 4320×2160 at 50 fps, that the site\'s flat player cannot show.')));
+  }
 
-  function tabSettings(body) {
+  function pageLists(body) {
     const s = SCE.settings;
-    body.append(
-      h('div', null, h('h2', { text: 'Money' }), h('div', { class: 'card' },
-        option('showUsd', 'Show dollars instead of tokens', 'Balances, tips and totals in this panel.'),
-        option('convertSite', 'Convert amounts on the site too', 'Tip menus, chat tips and prices show their dollar value.'),
-        h('div', { class: 'opt' },
-          h('div', { class: 't' }, h('div', { text: 'Which side of the token' }), h('span', { text: 'Payout: what the model receives. Cost: what you pay when buying packages (about double).' })),
-          h('div', { class: 'seg' }, [['payout', 'Payout'], ['cost', 'My cost']].map(([v, t]) =>
-            h('button', { class: s.tokenView === v ? 'on' : '', text: t, onclick: () => SCE.setSetting('tokenView', v) })))),
-        h('div', { class: 'opt' },
-          h('div', { class: 't' }, h('div', { text: 'Payout per token' }), h('span', { text: 'US dollars the model is paid for one token.' })),
-          h('input', {
-            class: 'field', style: 'width:84px', type: 'number', min: '0.001', step: '0.005', value: String(s.tokenUsd),
-            'aria-label': 'Payout per token in US dollars',
-            onchange: e => { const v = Number(e.target.value); if (v > 0) SCE.setSetting('tokenUsd', v); },
-          })),
-        h('div', { class: 'opt' },
-          h('div', { class: 't' }, h('div', { text: 'Your cost per token' }), h('span', { text: 'From the package you usually buy: price ÷ tokens.' })),
-          h('input', {
-            class: 'field', style: 'width:84px', type: 'number', min: '0.001', step: '0.005', value: String(s.tokenCostUsd),
-            'aria-label': 'Your cost per token',
-            onchange: e => { const v = Number(e.target.value); if (v > 0) SCE.setSetting('tokenCostUsd', v); },
-          })))),
-      sharesCard(),
-      h('div', null, h('h2', { text: 'Player' }), h('div', { class: 'card' },
-        option('videoHud', 'Stream health and controls', 'A small readout on the player: live, buffering, stalled or no data, with speed, pop-out, screenshot and picture adjustments.'),
-        option('videoAutoRecover', 'Reconnect automatically', 'When the stream stops: nudge the player, reopen the stream through the site\'s own controls, then ask the site to reconnect. No reload needed.'),
-        option('videoReloadLastResort', 'Reload the page as a last resort', 'Only after about 75 seconds without data and every softer step has failed.'))),
-      h('div', null, h('h2', { text: 'Privacy' }), h('div', { class: 'card' },
-        option('blur', 'Blur pictures and video', 'Alt+B switches it. Alt+X blurs, pauses and mutes everything at once. The tab title is masked too.'),
+    const gs = (SCE.genders || []).slice().sort();
+    const pretty = g => ({ females: 'Women', males: 'Men', couples: 'Couples', trans: 'Trans',
+      female: 'Women', male: 'Men', tranny: 'Trans', femaleTranny: 'Trans women', maleTranny: 'Trans men',
+      maleFemale: 'Woman + man', femaleMale: 'Woman + man', femaleFemale: 'Two women',
+      maleMale: 'Two men', other: 'Other' })[g] || g;
+    const rows = (SCE.filterLog || []).slice(0, 8);
+    const when = t => {
+      const sec = Math.max(0, Math.round((Date.now() - t) / 1000));
+      return sec < 60 ? sec + 's ago' : Math.round(sec / 60) + 'm ago';
+    };
+    put(body,
+      group('Model lists',
+        option('friendsFirst', 'People you know first', 'Friends, then favourites, at the top of every list.'),
+        option('hideRelated', 'Hide Related and Featured', 'The rows of other models under the player.'),
+        option('hoverPreview', 'Live preview on cards', 'Resting on a model card plays her stream in it.')),
+      group('Age range',
+        numOption('minAge', 'Youngest to show', '0 for no limit.', { min: '0', max: '99', blankZero: true, placeholder: 'any', fallback: 0 }),
+        numOption('maxAge', 'Oldest to show', '0 for no limit.', { min: '0', max: '99', blankZero: true, placeholder: 'any', fallback: 0 }),
+        note('Lists only carry an age band: 18–21, 22–29, 30–39, 40–49, 50+. Only bands wholly inside your range are asked for. A room that gives a real age is checked exactly.')),
+      group('Kinds to hide',
+        gs.length ? gs.map(g => listOption('blockGenders', g, pretty(g), g))
+          : note('The kinds the site shows you appear here as you browse, each with its own switch.')),
+      group('Filter log',
+        option('logFilters', 'Log what was hidden', 'Also printed in the browser console (F12) as warnings.'),
+        rows.length
+          ? rows.map(r => h('div', { class: 'logrow' },
+              h('span', { title: String(r.path || ''), text: String(r.path || '').replace('/api/front/', '') }),
+              h('span', { text: r.ask ? 'asked for ' + r.ask.join(', ')
+                : r.before === r.after ? `${r.before} shown, none hidden`
+                  : `${r.before} → ${r.after} (${Object.entries(r.gone || {}).map(([k, n]) => n + ' ' + k).join(', ')})` }),
+              h('span', { text: when(r.at) })))
+          : note('Nothing filtered yet. Open a listing page and come back.')));
+  }
+
+  function pageChat(body) {
+    const s = SCE.settings;
+    const T = (SCE.inline && SCE.inline.translate) || { state: 'off', note: '' };
+    const langs = [['en', 'English'], ['es', 'Spanish'], ['it', 'Italian'], ['pt', 'Portuguese'], ['fr', 'French'],
+      ['de', 'German'], ['ru', 'Russian'], ['pl', 'Polish'], ['tr', 'Turkish'], ['ro', 'Romanian']];
+    put(body,
+      group('Repeated messages',
+        option('spamFilter', 'Hide repeated messages', `The same line from the same sender is dropped.${SCE.spamHidden ? ` ${SCE.spamHidden} hidden on this page.` : ''}`),
+        s.spamFilter && segOption('spamScope', 'Applies to', 'Models run auto-posters; users paste too.', [['all', 'Everyone'], ['model', 'Model only']]),
+        s.spamFilter && numOption('spamWindowMin', 'Show a line again after', 'Minutes before a repeat is let through.', { min: '1', max: '240', ok: v => v >= 1, label: 'Minutes before a repeat is shown again' })),
+      group('Translation',
+        option('translate', 'Translate what people write', 'Uses the browser\'s own translator, so nothing leaves this computer.'),
+        s.translate ? optRow('Translate into', T.note || (T.state === 'on' ? 'Working.' : 'Starts when the first foreign line arrives.'),
+          h('select', { class: 'field', style: 'flex:0 1 150px', 'aria-label': 'Language to translate into', 'data-k': 'translateTo',
+            onchange: e => SCE.setSetting('translateTo', e.target.value) },
+            langs.map(([v, t]) => h('option', { value: v, text: t, selected: s.translateTo === v })))) : null),
+      group('Hide in the chat',
+        option('hidePromos', 'Membership adverts', 'The "Go Ultimate" banner, upsell strips and purchase offers.'),
+        option('hideChatAppCards', 'App cards', '"Choose your way to play" and similar promo cards.'),
+        option('hideChatToyLines', 'Toy vibration lines', '"Medium vibration 6s by …" after each tip.'),
+        option('hideChatGoalCards', 'Goal progress cards', 'The "$X left to reach the goal" cards.'),
+        option('hideChatStreaks', 'Streaks and achievements', 'Tip streaks, level-ups, badges and chat games.'),
+        option('hideChatMenuAnnounce', 'Tip menu announcements', 'The rows that repeat her menu into the chat.'),
+        option('hideLotteryBanner', 'Giveaway banner', 'The hourly draw strip. Auto-enter keeps working.')),
+      group('Knights',
+        option('knightSkipConfirm', 'Skip the mute confirmation', 'Presses Mute on the site\'s "are you sure" popup for you.')));
+  }
+
+  const ALWAYS_SHOWN = ['friendshipInvited', 'modelToStudioConnectionRequest'];
+  function pageAlerts(body) {
+    const types = (SCE.notifTypes || []).slice().sort();
+    const pretty = t => t.replace(/([A-Z])/g, ' $1').replace(/^./, c => c.toUpperCase());
+    put(body,
+      group('Alerts',
+        option('dmAlerts', 'When someone writes to you', 'Messages, friendship invites, knightings. Never bulk advertising.'),
+        option('favAlerts', 'When a favorite goes live', 'Checked every two minutes while a Stripchat tab is open.')),
+      group('Notification bell',
+        option('onlyPeopleNotifications', 'Only what people did', 'Friendship, knight and fan club stay; news, offers and reminders go.'),
+        option('syncNotifsAcrossTabs', 'Clear the bell in every tab', 'Reading notifications in one tab clears the badge in the others.')),
+      group('Hide these kinds of notification',
+        note('Switch on = hidden. Each kind you receive is listed here as it arrives.'),
+        // invitations that need an answer are never filtered (page.js exempts them)
+        ALWAYS_SHOWN.map(t => optRow(pretty(t), 'Always shown: it needs your answer, so it cannot be hidden.',
+          h('button', { class: 'sw', type: 'button', role: 'switch', 'aria-checked': 'false', disabled: true, 'aria-label': `${pretty(t)} is always shown`, 'data-k': `locked:${t}` }))),
+        types.filter(t => !ALWAYS_SHOWN.includes(t)).map(t => listOption('blockedNotifTypes', t, `Hide ${pretty(t)}`, t))),
+      group('Private messages',
+        option('mediaAutoLoad', 'Load the whole media history', 'Opening the gallery reads every older message of the conversation.'),
+        navRow('Bulk messages', 'Hide, mark read and remove them in the Inbox tab.', () => { ui.tab = 'media'; renderPanel(); })));
+  }
+
+  function pageApps(body) {
+    const s = SCE.settings;
+    // every app ever seen in a room, plus the ones already on the hide list
+    const apps = Object.assign({}, SCE.catalog.apps);
+    for (const n of s.blockedApps) if (!apps[n]) apps[n] = { title: n, category: '' };
+    const names = Object.keys(apps).sort((x, y) => apps[x].title.localeCompare(apps[y].title));
+    const exts = SCE.catalog.exts;
+    const slugs = Object.keys(exts).sort();
+    put(body,
+      group('Room apps',
+        option('blockApps', 'App disabler', 'Removes the chosen bots, games and widgets from every room.'),
+        s.blockApps && option('blockAllApps', 'Hide every app', 'Including ones not seen yet.'),
+        s.blockApps && names.map(n => listOption('blockedApps', n, apps[n].title, apps[n].category || n, s.blockAllApps)),
+        s.blockApps && !names.length && note('Apps appear here after you open a room.')),
+      group('Room extensions',
+        option('blockAllExtensions', 'Hide every extension', 'Toy controls and games that rooms load on top of the player.'),
+        slugs.map(sl => listOption('blockedExtensions', sl, exts[sl].title, exts[sl].category, s.blockAllExtensions)),
+        !slugs.length && note('Extensions appear here after you open a room that uses one.')));
+  }
+
+  function pagePrivacy(body) {
+    const s = SCE.settings;
+    put(body,
+      group('Blur',
+        option('blur', 'Blur pictures and video', 'Alt+B switches it. The tab title is masked too.'),
         option('blurPeek', 'Reveal under the pointer', 'Whatever you point at is shown clearly.'),
-        option('blurOnLeave', 'Blur when the window loses focus', 'Alt-tab away and everything blurs; it clears when you come back.'),
-        h('div', { class: 'opt' },
-          h('div', { class: 't' }, h('div', { text: 'Blur strength' })),
-          h('input', { type: 'range', min: '6', max: '60', step: '2', value: String(s.blurAmount), 'aria-label': 'Blur strength',
-            onchange: e => SCE.setSetting('blurAmount', Number(e.target.value)) })))),
-      h('div', null, h('h2', { text: 'Favorites' }), h('div', { class: 'card' },
-        option('favAlerts', 'Tell me when a favorite goes live', 'Checked every two minutes while a Stripchat tab is open; click the message to open the room.'))),
-      h('div', null, h('h2', { text: 'Language' }), h('div', { class: 'card' },
-        option('forceEnglish', 'Always use the English site', 'Leaves language versions such as ita.stripchat.com for stripchat.com.'))),
-      h('div', null, h('h2', { text: 'Counter' }), h('div', { class: 'card' },
-        h('div', { class: 'opt' },
-          h('div', { class: 't' }, h('div', { text: 'Spending alert' }), h('span', { text: 'Warns when spending since the counter started passes this many dollars. 0 turns it off.' })),
-          h('input', { class: 'field', style: 'width:84px', type: 'number', min: '0', step: '5', value: String(s.budgetUsd),
-            'aria-label': 'Spending alert in US dollars',
-            onchange: e => { const v = Number(e.target.value); if (v >= 0) SCE.setSetting('budgetUsd', v); } })),
-        option('counter', 'Count tokens', 'Keeps balance, spending and room tips across reloads.'),
-        option('autoClearOnLoad', 'Start fresh on every page load', 'Clears the counter each time a Stripchat page loads.'))),
-      (() => {
-        // every app ever seen in a room, plus the ones already on the hide list
-        const apps = Object.assign({}, SCE.catalog.apps);
-        for (const n of s.blockedApps) if (!apps[n]) apps[n] = { title: n, category: '' };
-        const names = Object.keys(apps).sort((x, y) => apps[x].title.localeCompare(apps[y].title));
-        return h('div', null, h('h2', { text: 'Room apps' }), h('div', { class: 'card' },
-          option('blockApps', 'App disabler', 'Removes the chosen bots, games and widgets from every room, immediately.'),
-          s.blockApps && option('blockAllApps', 'Hide every app', 'Including ones not seen yet.'),
-          s.blockApps && names.map(n => listOption('blockedApps', n, apps[n].title, apps[n].category || n, s.blockAllApps)),
-          s.blockApps && !names.length && h('div', { class: 'small muted', text: 'Apps appear here after you open a room.' })));
-      })(),
-      h('div', null, h('h2', { text: 'Inbox' }), h('div', { class: 'card' },
-        option('hideMassMessages', 'Hide bulk messages', 'The identical line a model sends to everyone stays out of your conversation list and off the unread badge.'),
-        option('hideMassInThread', 'Hide them inside conversations', 'Adverts between the real lines of a chat, photo ones included.'),
-        option('markMassRead', 'Mark bulk messages read', 'Clears their unread mark by itself. Real messages are never touched.'))),
-      (() => {
-        const gs = (SCE.genders || []).slice().sort();
-        const pretty = g => ({ females: 'Women', males: 'Men', couples: 'Couples', trans: 'Trans',
-          female: 'Women', male: 'Men', tranny: 'Trans', femaleTranny: 'Trans women', maleTranny: 'Trans men',
-          maleFemale: 'Woman + man', femaleMale: 'Woman + man', femaleFemale: 'Two women',
-          maleMale: 'Two men', other: 'Other' })[g] || g;
-        const num = (key, label, hint) => h('div', { class: 'opt' },
-          h('div', { class: 't' }, h('div', { text: label }), h('span', { text: hint })),
-          h('input', { class: 'field', style: 'width:84px', type: 'number', min: '0', max: '99', value: String(s[key] || ''),
-            placeholder: 'any', 'aria-label': label,
-            onchange: e => { const v = Number(e.target.value); SCE.setSetting(key, v >= 0 ? v : 0); } }));
-        return h('div', null, h('h2', { text: 'What to show' }), h('div', { class: 'card' },
-          option('friendsFirst', 'People you know first', 'Friends, then favourites, at the top of every list the site shows, including Related and Featured.'),
-          option('hideRelated', 'Hide the Related and Featured strips', 'The rows of other models under the player.'),
-          option('maxQuality', 'Always the largest picture', 'The smaller sizes are taken out of the stream, so the player cannot settle for one of them.'),
-          option('hoverPreview', 'Cards move when you rest on them', 'Resting the pointer on a model shows her live stream in the card. It is the same stream clicking her would open, so nothing extra is fetched.'),
-          option('ownPlayer', 'VR views in the player', 'A room that broadcasts in VR sends a second, much larger feed — up to 4320×2160 at 50 fps — that the site’s flat player cannot show. Three buttons for it are added to the player’s own row: both eyes as sent, one eye filling the screen, or the picture unwrapped to look around. The site’s own play, sound and full screen keep working as they are.'),
-          SCE.settings.ownPlayer && option('vrLookDefault', 'Open VR rooms unwrapped', 'A room sending a VR picture starts in the look-around view instead of the flat one.'),
-          option('vrTakeover', 'Open VR feeds here', 'The VR button in a room shows her feed on this screen, flat or to look around, instead of the notice asking you to put on a headset.'),
-          num('minAge', 'Youngest to show', 'Below this age is left out. 0 for no limit.'),
-          num('maxAge', 'Oldest to show', 'Above this age is left out. 0 for no limit.'),
-          h('div', { class: 'small muted', style: 'margin:-2px 0 6px' },
-            h('span', { text: 'The site never tells us a model’s age in its lists, only which age band she is in — teen 18–21, young 22–29, milf 30–39, mature 40–49, 50 and over. Only bands that fall wholly inside your range are asked for, so 17–30 brings teen and young and leaves the milf band out rather than letting it drag in everyone up to 39. A room that gives a real age is checked exactly.' })),
-          option('logFilters', 'Say in the console what was hidden', 'The same lines go to the browser console (F12), printed as warnings so Edge shows them without changing any level. Edge greys out its "Custom levels" picker while the message sidebar is open — close that sidebar if you want to change what it shows.'),
-          (() => {
-            const rows = (SCE.filterLog || []).slice(0, 8);
-            const when = t => {
-              const s = Math.max(0, Math.round((Date.now() - t) / 1000));
-              return s < 60 ? s + 's ago' : Math.round(s / 60) + 'm ago';
-            };
-            return h('div', { class: 'card', style: 'margin-top:8px' },
-              h('div', { class: 'small muted', style: 'margin-bottom:6px',
-                text: 'What the filters have actually done, newest first. This is the same thing the console says, kept here so nothing can hide it.' }),
-              rows.length
-                ? h('div', { class: 'list' }, rows.map(r => h('div', { class: 'small', style: 'display:flex;gap:8px;justify-content:space-between' },
-                  h('span', { style: 'opacity:.75;overflow:hidden;text-overflow:ellipsis;white-space:nowrap',
-                    text: String(r.path || '').replace('/api/front/', '') }),
-                  h('span', { style: 'flex:none',
-                    text: r.ask ? 'asked for ' + r.ask.join(', ')
-                      : r.before === r.after ? `${r.before} shown, none hidden`
-                        : `${r.before} → ${r.after} (${Object.entries(r.gone || {}).map(([k, n]) => n + ' ' + k).join(', ')})` }),
-                  h('span', { style: 'flex:none;opacity:.5', text: when(r.at) }))))
-                : h('div', { class: 'small muted', text: 'Nothing yet — open a listing page and come back.' }));
-          })(),
-          gs.length
-            ? h('div', { class: 'list', style: 'margin-top:4px' }, gs.map(g => listOption('blockGenders', g, `Hide ${pretty(g)}`, g)))
-            : h('div', { class: 'small muted', text: 'The kinds the site shows you appear here as you browse, each with its own switch.' })));
-      })(),
-      (() => {
-        const T = (SCE.inline && SCE.inline.translate) || { state: 'off', note: '' };
-        const langs = [['en', 'English'], ['es', 'Spanish'], ['it', 'Italian'], ['pt', 'Portuguese'], ['fr', 'French'],
-          ['de', 'German'], ['ru', 'Russian'], ['pl', 'Polish'], ['tr', 'Turkish'], ['ro', 'Romanian']];
-        return h('div', null, h('h2', { text: 'Messages' }), h('div', { class: 'card' },
-          option('dmAlerts', 'Tell me when someone writes',
-            'A message written to you, a friendship invite, a knighting. Bulk advertising never raises one. Click the message to open her page.'),
-          option('translate', 'Translate what people write',
-            'Uses the translator built into the browser, so the words never leave this computer. The original stays and the translation goes under it.'),
-          s.translate ? h('div', { class: 'opt' },
-            h('div', { class: 't' }, h('div', { text: 'Translate into' }), h('span', { text: T.note || (T.state === 'on' ? 'Working.' : 'Starts when the first foreign line arrives.') })),
-            h('select', { class: 'field', 'aria-label': 'Language to translate into',
-              onchange: e => SCE.setSetting('translateTo', e.target.value) },
-              langs.map(([v, t]) => h('option', { value: v, text: t, selected: s.translateTo === v })))) : null));
-      })(),
-      (() => {
-        const types = (SCE.notifTypes || []).slice().sort();
-        const pretty = t => t.replace(/([A-Z])/g, ' $1').replace(/^./, c => c.toUpperCase());
-        return h('div', null, h('h2', { text: 'Notifications' }), h('div', { class: 'card' },
-          option('onlyPeopleNotifications', 'Only what people did',
-            'Friendship, knight, fan club and the like stay; the site talking to itself (news, offers, reminders) goes.'),
-          option('syncNotifsAcrossTabs', 'Clear the bell in every tab',
-            'Reading your notifications in one tab clears the badge in the others, which the site itself only does after a reload.'),
-          types.length
-            ? h('div', { class: 'list', style: 'margin-top:4px' }, types.map(t => listOption('blockedNotifTypes', t, pretty(t), t)))
-            : h('div', { class: 'small muted', text: 'The kinds you receive appear here as they arrive, each with its own switch.' })));
-      })(),
-      h('div', null, h('h2', { text: 'Chat nags' }), h('div', { class: 'card' },
-        option('hidePromos', 'Hide the site\'s membership adverts', 'The "Go Ultimate" sidebar banner, the upsell strips and the purchase offers.'),
-        option('hideWatermark', 'Hide the watermark on the stream', 'The Stripchat logo laid over the picture. Only hidden in your own view.'),
-        option('hideChatAppCards', 'Hide app cards in chat', '"Choose your way to play", "Control interactive sex toy" and similar promo cards.'),
-        option('hideChatToyLines', 'Hide toy vibration lines', '"Medium vibration 6s by …" entries after each tip.'),
-        option('hideChatGoalCards', 'Hide goal progress cards', 'The "$X left to reach the goal" cards.'),
-        option('hideChatStreaks', 'Hide streaks and achievements', 'Tip streaks, level-ups, badges and the little games the site plays in the chat.'),
-        option('hideChatMenuAnnounce', 'Hide tip menu announcements', 'The rows that repeat her menu into the chat.'),
-        option('hideLotteryBanner', 'Hide the giveaway banner', 'The hourly draw strip under the chat (auto-enter keeps working).'))),
-      (() => {
-        const exts = SCE.catalog.exts;
-        const slugs = Object.keys(exts).sort();
-        return h('div', null, h('h2', { text: 'Room extensions' }), h('div', { class: 'card' },
-          option('blockAllExtensions', 'Hide every extension', 'Toy controls and games that rooms load on top of the player.'),
-          slugs.map(sl => listOption('blockedExtensions', sl, exts[sl].title, exts[sl].category, s.blockAllExtensions)),
-          !slugs.length && h('div', { class: 'small muted', text: 'Extensions appear here after you open a room that uses one.' })));
-      })(),
-      h('div', null, h('h2', { text: 'Privacy and fixes' }), h('div', { class: 'card' },
-        option('blockTracking', 'Block analytics and tracking',
-          `Telemetry and third-party analytics calls are answered locally and never sent.${SCE.trackedCount ? ` ${SCE.trackedCount} blocked on this page.` : ''}`),
-        option('knightSkipConfirm', 'Knight: skip the mute confirmation', 'Presses Mute on the site\'s "are you sure" popup for you.'),
-        option('autoReload', 'Reload when the site crashes', 'Presses the site\'s "Reload Page" button on its error screen.'))),
-      h('div', null, h('h2', { text: 'Interface' }), h('div', { class: 'card' },
-        h('div', { class: 'opt' },
-          h('div', { class: 't' }, h('div', { text: 'Panel side' }), h('span', { text: 'Alt+S opens this panel, Alt+F the model finder (also "Find" in the site header).' })),
-          h('div', { class: 'seg' }, ['left', 'right'].map(side =>
-            h('button', { class: s.dockSide === side ? 'on' : '', text: side === 'left' ? 'Left' : 'Right', onclick: () => SCE.setSetting('dockSide', side) })))))));
+        option('blurOnLeave', 'Blur when the window loses focus', 'It clears when you come back.'),
+        optRow('Blur strength', null, h('input', { type: 'range', min: '6', max: '60', step: '2', value: String(s.blurAmount), 'aria-label': 'Blur strength', 'data-k': 'blurAmount',
+          style: 'flex:0 1 150px', onchange: e => SCE.setSetting('blurAmount', Number(e.target.value)) })),
+        note('Alt+X is the panic key: it blurs, pauses and mutes everything at once.')),
+      group('Tracking',
+        option('blockTracking', 'Block analytics and tracking', `Telemetry calls are answered locally and never sent.${SCE.trackedCount ? ` ${SCE.trackedCount} blocked on this page.` : ''}`)));
+  }
+
+  function pageGeneral(body) {
+    const row = (k, t) => [h('kbd', { text: k }), h('span', { text: t })];
+    put(body,
+      group('Site',
+        option('forceEnglish', 'Always use the English site', 'Leaves language versions such as ita.stripchat.com for stripchat.com.'),
+        option('autoReload', 'Reload when the site crashes', 'Presses "Reload Page" on the site\'s error screen.')),
+      group('This panel',
+        segOption('dockSide', 'Panel side', 'Which edge it docks to on a wide screen.', [['left', 'Left'], ['right', 'Right']])),
+      section('Shortcuts', h('div', { class: 'card flush' }, h('div', { class: 'keys' },
+        row('Alt+S', 'Open or close this panel'), row('Alt+F', 'Model finder'),
+        row('Alt+B', 'Blur on or off'), row('Alt+X', 'Panic: blur, pause and mute'), row('Esc', 'Close what is open')))));
   }
 
   // ---------- full-screen views ----------
   function setView(name) {
     if (ui.view === 'vr' && name !== 'vr') closeVr();
+    if (lbEl && name !== 'gallery') closeLightbox();
+    const was = ui.view;
     ui.view = name;
     if (viewEl) { viewEl.remove(); viewEl = null; }
     if (name === 'finder') buildFinder();
@@ -5973,8 +7068,8 @@
     else if (name === 'performer') buildPerformer();
     else if (name === 'purge') buildPurge();
     else if (name === 'vr') buildVr();
-    if (name) togglePanel(false);
-    renderDock();
+    if (name) { place(); togglePanel(false); }
+    if (was !== name) SCE.emit('ui', { open: ui.open, view: ui.view });
   }
 
   // ----- performer income view (inside the site, over the room) -----
@@ -5985,8 +7080,8 @@
     perfBody = h('div', { class: 'perf' });
     viewEl = h('div', { class: 'full', role: 'dialog', 'aria-label': 'Performer income' },
       h('div', { class: 'tools' }, perfTitle, h('span', { class: 'sp' }),
-        h('button', { class: 'btn', text: 'Own tab', title: 'Open this view in its own tab', onclick: () => SCE.openPerformerTab(p.modelId, p.name) }),
-        h('button', { class: 'x', text: '✕', 'aria-label': 'Close', onclick: () => setView(null) })),
+        h('button', { class: 'btn quiet', text: 'Own tab ↗', title: 'Open this view in its own tab', onclick: () => SCE.openPerformerTab(p.modelId, p.name) }),
+        closeBtn(() => setView(null))),
       perfBody);
     root.append(viewEl);
     if (!perfInfo || perfInfo.modelId !== String(p.modelId)) {
@@ -5998,69 +7093,101 @@
   }
   function renderPerformer() {
     if (ui.view !== 'performer' || !perfBody || !perfInfo) return;
+    const scroll = perfBody.scrollTop;
     SCE.performer.render(perfBody, perfInfo);
+    perfBody.scrollTop = scroll;
     perfTitle.textContent = perfInfo.name || 'Performer';
   }
 
   // ----- model finder -----
-  let finderGrid, finderStatus, finderCountry, finderTags, finderTagsKey = '';
+  let finderGrid, finderStatus, finderCountry, finderTags, finderTagsKey = '', finderFilterBtn;
+  const FINDER_DEFAULTS = { newOnly: false, favOnly: false, hd: false, lovense: false, mobile: 'any', status: 'any', country: '', maxRate: 0, offline: false, menuQ: '' };
+  const tagCount = () => Object.values(SCE.browse.state.tags).filter(v => Array.isArray(v) ? v.length : v).length;
+  function finderActive() {
+    const f = ui.finder, B = SCE.browse;
+    return [f.offline, f.menuQ.trim(), B.state.newOnly, f.favOnly, f.hd, f.lovense, f.status !== 'any', f.mobile !== 'any', f.country, Number(f.maxRate) > 0]
+      .filter(Boolean).length + tagCount();
+  }
+  function paintFilterBtn() {
+    if (!finderFilterBtn) return;
+    const n = finderActive(), f = ui.finder;
+    clear(finderFilterBtn);
+    finderFilterBtn.append(icon('filter'), 'Filters', n ? h('b', { text: String(n) }) : '');
+    finderFilterBtn.classList.toggle('on', !!f.showFilters);
+    finderFilterBtn.classList.toggle('quiet', !f.showFilters);
+    finderFilterBtn.setAttribute('aria-expanded', String(!!f.showFilters));
+  }
 
   function buildFinder() {
     const f = ui.finder, B = SCE.browse;
+    if (f.showFilters == null) f.showFilters = window.innerWidth > 768; // open on a desktop, behind the button on a phone
     const rerender = () => { f.limit = 240; renderFinder(); };
     const toggle = (key, label) => {
-      const b = h('button', { class: 'btn' + (f[key] ? ' on' : ''), text: label, 'aria-pressed': String(!!f[key]),
+      const b = h('button', { class: 'chip' + (f[key] ? ' on' : ''), text: label, 'aria-pressed': String(!!f[key]), 'data-f': key,
         onclick: () => { f[key] = !f[key]; b.classList.toggle('on', f[key]); b.setAttribute('aria-pressed', String(f[key])); rerender(); if (key === 'offline') scheduleSearch(); } });
       return b;
     };
-    const select = (key, label, opts) => h('select', { class: 'field', 'aria-label': label,
+    const select = (key, label, opts) => h('select', { class: 'field', 'aria-label': label, 'data-f': key,
       onchange: e => { f[key] = e.target.value; rerender(); } },
       opts.map(([v, t]) => h('option', { value: v, text: t, selected: String(f[key]) === v })));
 
-    finderCountry = h('select', { class: 'field', 'aria-label': 'Country', onchange: e => { f.country = e.target.value; rerender(); } });
+    finderCountry = h('select', { class: 'field', 'aria-label': 'Country', 'data-f': 'country', onchange: e => { f.country = e.target.value; rerender(); } });
     finderStatus = h('div', { class: 'status' });
     finderGrid = h('div', { class: 'grid', onscroll: onFinderScroll });
     finderTags = h('span', { style: 'display:contents' });
     finderTagsKey = '';
+    const filters = h('div', { class: 'filters', hidden: !f.showFilters },
+      h('select', { class: 'field', 'aria-label': 'Category', 'data-f': 'category',
+        onchange: e => { B.state.tags = {}; B.load(e.target.value); B.loadTags(); } },
+        [['girls', 'Girls'], ['couples', 'Couples'], ['men', 'Guys'], ['trans', 'Trans']].map(([v, t]) =>
+          h('option', { value: v, text: t, selected: B.state.category === v }))),
+      select('sort', 'Sort', [['viewers', 'Most viewers'], ['quiet', 'Fewest viewers'], ['recent', 'Just started'], ['cheap', 'Cheapest private'], ['name', 'Name']]),
+      select('status', 'Show type', [['any', 'Any show'], ['public', 'Public'], ['private', 'In private'], ['groupShow', 'Group show']]),
+      select('mobile', 'Device', [['any', 'Any device'], ['no', 'No mobile'], ['only', 'Mobile only']]),
+      finderCountry,
+      select('maxRate', 'Private price', [['0', 'Any price'], ['8', '≤ 8 tk/min'], ['16', '≤ 16 tk/min'], ['32', '≤ 32 tk/min'], ['60', '≤ 60 tk/min']]),
+      finderTags,
+      h('input', { class: 'field', type: 'search', placeholder: 'Tip menu contains…', value: f.menuQ, 'data-f': 'menuQ',
+        title: 'Finds models whose tip menu has this (menus are fetched one by one, so results fill in)',
+        'aria-label': 'Tip menu contains', oninput: e => { f.menuQ = e.target.value; rerender(); } }),
+      (() => {
+        const b = h('button', { class: 'chip' + (B.state.newOnly ? ' on' : ''), text: 'New only', 'aria-pressed': String(B.state.newOnly), 'data-f': 'newOnly',
+          onclick: () => {
+            const on = !B.state.newOnly;
+            b.classList.toggle('on', on); b.setAttribute('aria-pressed', String(on));
+            f.limit = 240; B.load(undefined, on);
+          } });
+        return b;
+      })(),
+      toggle('favOnly', 'Favorites'),
+      toggle('hd', 'HD'),
+      toggle('lovense', 'Interactive toy'),
+      toggle('offline', 'Include offline'),
+      h('button', { class: 'btn quiet', text: 'Reset filters', 'data-f': 'reset', onclick: () => {
+        Object.assign(f, FINDER_DEFAULTS, { q: '', limit: 240 });
+        const hadServer = B.state.newOnly || tagCount() > 0;
+        B.state.tags = {};
+        viewEl.remove(); viewEl = null; buildFinder();
+        if (hadServer) B.load(undefined, false);
+      } }));
+    finderFilterBtn = h('button', { class: 'btn', type: 'button', 'data-f': 'toggleFilters',
+      onclick: () => { f.showFilters = !f.showFilters; filters.hidden = !f.showFilters; paintFilterBtn(); } });
 
     viewEl = h('div', { class: 'full', role: 'dialog', 'aria-label': 'Find models' },
       h('div', { class: 'tools' },
         h('h1', { text: 'Find models' }),
-        h('input', { class: 'field', style: 'width:200px', type: 'search', placeholder: 'Search by name', value: f.q,
+        h('input', { class: 'field search', type: 'search', placeholder: 'Search by name', value: f.q, 'data-f': 'q',
           'aria-label': 'Search by name', oninput: e => { f.q = e.target.value; rerender(); scheduleSearch(); } }),
-        toggle('offline', 'Include offline'),
-        h('input', { class: 'field', style: 'width:190px', type: 'search', placeholder: 'Tip menu contains…', value: f.menuQ,
-          title: 'Finds models whose tip menu has this (menus are fetched one by one, so results fill in)',
-          'aria-label': 'Tip menu contains', oninput: e => { f.menuQ = e.target.value; rerender(); } }),
-        h('select', { class: 'field', 'aria-label': 'Category',
-          onchange: e => { B.state.tags = {}; B.load(e.target.value); B.loadTags(); } },
-          [['girls', 'Girls'], ['couples', 'Couples'], ['men', 'Guys'], ['trans', 'Trans']].map(([v, t]) =>
-            h('option', { value: v, text: t, selected: B.state.category === v }))),
-        (() => {
-          const b = h('button', { class: 'btn' + (B.state.newOnly ? ' on' : ''), text: 'New only', 'aria-pressed': String(B.state.newOnly),
-            onclick: () => {
-              const on = !B.state.newOnly;
-              b.classList.toggle('on', on); b.setAttribute('aria-pressed', String(on));
-              f.limit = 240; B.load(undefined, on);
-            } });
-          return b;
-        })(),
-        finderTags,
-        toggle('favOnly', 'Favorites'),
-        toggle('hd', 'HD'),
-        toggle('lovense', 'Interactive toy'),
-        select('status', 'Show type', [['any', 'Any show'], ['public', 'Public'], ['private', 'In private'], ['groupShow', 'Group show']]),
-        select('mobile', 'Device', [['any', 'Any device'], ['no', 'No mobile'], ['only', 'Mobile only']]),
-        finderCountry,
-        select('maxRate', 'Private price', [['0', 'Any price'], ['8', '≤ 8 tk/min'], ['16', '≤ 16 tk/min'], ['32', '≤ 32 tk/min'], ['60', '≤ 60 tk/min']]),
-        select('sort', 'Sort', [['viewers', 'Most viewers'], ['quiet', 'Fewest viewers'], ['recent', 'Just started'], ['cheap', 'Cheapest private'], ['name', 'Name']]),
         h('span', { class: 'sp' }),
-        h('button', { class: 'btn', text: 'Refresh', onclick: () => B.load() }),
-        !SCE.site && h('button', { class: 'btn', text: 'Open in own tab ↗', title: 'The finder as its own page, away from the site',
+        finderFilterBtn,
+        h('button', { class: 'btn quiet', text: 'Refresh', 'data-f': 'refresh', onclick: () => B.load() }),
+        !SCE.site && h('button', { class: 'btn quiet', text: 'Own tab ↗', title: 'The finder as its own page, away from the site',
           onclick: () => SCE.openFinderTab() }),
-        !SCE.site && h('button', { class: 'x', text: '✕', 'aria-label': 'Close', onclick: () => setView(null) })),
-      finderStatus, finderGrid);
+        SCE.site && h('button', { class: 'btn quiet', text: 'Settings', title: 'SC Enhancer panel', onclick: () => SCE.ui.toggle() }),
+        !SCE.site && closeBtn(() => setView(null), 'Close the finder')),
+      filters, finderStatus, finderGrid);
     root.append(viewEl);
+    paintFilterBtn();
     if (!B.state.models.size || Date.now() - B.state.loadedAt > 120000) B.load();
     B.loadTags();
     SCE.mouflon.warm();
@@ -6170,15 +7297,16 @@
           finderTags.append(h('span', { class: 'agebar', role: 'group', 'aria-label': 'Age range' },
             h('span', { class: 'muted small', text: 'Age' }),
             p.options.map(o => h('button', { class: 'chip' + (chosen.includes(o.tag) ? ' on' : ''), 'aria-pressed': String(chosen.includes(o.tag)),
-              title: `${o.live} online`, text: SCE.browseAgeLabel(o.tag),
+              title: `${o.live} online`, text: SCE.browseAgeLabel(o.tag), 'data-f': 'age:' + o.tag,
               onclick: () => { f.limit = 240; B.toggleTag('age', o.tag); } }))));
           continue;
         }
-        finderTags.append(h('select', { class: 'field', 'aria-label': p.label, onchange: e => { f.limit = 240; B.setTag(p.id, e.target.value); } },
+        finderTags.append(h('select', { class: 'field', 'aria-label': p.label, 'data-f': 'tag:' + p.id, onchange: e => { f.limit = 240; B.setTag(p.id, e.target.value); } },
           h('option', { value: '', text: p.label }),
           p.options.map(o => h('option', { value: o.tag, text: `${o.label} (${o.live})`, selected: s.tags[p.id] === o.tag }))));
       }
     }
+    paintFilterBtn();
 
     // country list follows what is loaded
     const want = [['', 'Any country']].concat(B.countries().map(([c, n]) => [c, `${c.toUpperCase()} (${n})`]));
@@ -6188,8 +7316,8 @@
     }
 
     const first = items[0];
-    const diag = first ? ` · first: ${first.username ? 'name ok' : 'NO NAME'}, ${first.thumb ? 'thumb ok' : 'NO THUMB'}${
-      (!first.username || !first.thumb) && s.sampleKeys ? ' · fields: ' + s.sampleKeys.join(',') : ''}` : '';
+    const diag = first && (!first.username || !first.thumb) ? ` · first: ${first.username ? 'name ok' : 'NO NAME'}, ${first.thumb ? 'thumb ok' : 'NO THUMB'}${
+      s.sampleKeys ? ' · fields: ' + s.sampleKeys.join(',') : ''}` : '';
     const menuNote = menuQ.length >= 2 ? ` · tip menus: ${items.length} match${items.length === 1 ? '' : 'es'}${menuPending ? `, ${menuPending} still loading` : ''}` : '';
     finderStatus.textContent = (searching
       ? `${items.length} result${items.length === 1 ? '' : 's'} from the site's search, offline included` +
@@ -6200,9 +7328,14 @@
 
     if (!items.length) {
       clear(finderGrid);
-      finderGrid.append(h('div', { class: 'empty', text: menuPending ? `Reading tip menus… ${menuPending} to go` : menuQ.length >= 2 ? 'No tip menu with that.'
-        : searching ? (s.search.loading ? 'Searching…' : 'Nobody by that name.')
-        : s.loading ? 'Loading models…' : 'No models match these filters. Loosen one of them.' }));
+      const busy = menuPending || (searching && s.search.loading) || (!searching && s.loading);
+      finderGrid.append(busy
+        ? h('div', { class: 'empty' }, h('span', { class: 'spin' }), h('span', { text: menuPending ? `Reading tip menus… ${menuPending} to go` : searching ? 'Searching…' : 'Loading models…' }))
+        : s.note && !s.models.size && !searching
+          ? emptyState('The list did not load', s.note, h('button', { class: 'btn', text: 'Try again', onclick: () => B.load() }))
+          : emptyState(menuQ.length >= 2 ? 'No tip menu with that' : searching ? 'Nobody by that name' : 'No models match',
+            menuQ.length >= 2 || searching ? 'Try another word.' : 'Loosen one of the filters.',
+            !searching && finderActive() ? h('button', { class: 'btn quiet', text: 'Reset filters', onclick: () => viewEl.querySelector('[data-f="reset"]').click() }) : null));
       return;
     }
     // tiles are kept per model and reordered, so thumbnails never reload
@@ -6229,51 +7362,91 @@
   };
   const tileVersion = m => `${m.viewers}|${m.status}|${m.thumb}|${m.privateRate}|${m.online}|${m.menuHit ? m.menuHit.activity + m.menuHit.price : ''}|${SCE.settings.showUsd}|${recState(m.username)}`;
   function finderTile(m) {
-    const f = ui.finder;
-    {
-      const name = m.username || `#${m.id}`;
-      const rs = recState(m.username);
-      const img = picture([m.thumb, m.avatar], name);
-      const tile = h('a', { class: 'tile', href: (SCE.site || '') + '/' + encodeURIComponent(m.username || ''), target: SCE.site ? '_blank' : null,
-        rel: SCE.site ? 'noopener' : null, title: m.topic || name, 'data-v': tileVersion(m) },
-        h('span', { class: 'shot' }, img),
-        h('span', { class: 'tags' },
-          rs && h('span', { class: 'tag ' + (rs === 'rec' ? 'recing' : 'recadded'), title: rs === 'rec' ? 'Recording on StreaMonitor now' : 'On the recorder, waiting for her stream', text: rs === 'rec' ? '● REC' : 'REC' }),
-          m.online === false && h('span', { class: 'tag', style: 'background:#555', text: 'OFFLINE' }),
-          m.isNew && h('span', { class: 'tag new', text: 'NEW' }),
-          m.isFav && h('span', { class: 'tag fav', text: '♥' }),
-          m.online !== false && m.status && m.status !== 'public' && !/^(off|idle)$/.test(m.status) &&
-            h('span', { class: 'tag', text: m.status === 'groupShow' ? 'Group' : m.status === 'p2p' ? 'Cam2cam' : m.status === 'virtualPrivate' ? 'Private' : m.status }),
-          m.isHd && h('span', { class: 'tag', text: 'HD' })),
-        h('div', { class: 'cap' },
-          h('div', { class: 'name', text: name }),
-          h('div', { class: 'meta' },
-            h('span', { text: m.online === false ? `offline${m.country ? ' · ' + m.country.toUpperCase() : ''}` : `${m.viewers} watching${m.country ? ' · ' + m.country.toUpperCase() : ''}` }),
-            m.privateRate ? h('span', { text: `${fmt.amt(m.privateRate)}/min` }) : null),
-          m.menuHit ? h('div', { class: 'meta', style: 'color:var(--accent)' },
-            h('span', { style: 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap', text: m.menuHit.activity }),
-            h('span', { text: fmt.amt(m.menuHit.price) })) : null));
-      if (m.hls && m.online !== false) { // hover: play the live stream silently in the tile
-        tile.addEventListener('pointerenter', () => startLive(tile, m));
-        tile.addEventListener('pointerleave', stopLive);
-      }
-      return tile;
+    const name = m.username || `#${m.id}`;
+    const rs = recState(m.username);
+    const img = picture([m.thumb, m.avatar], name);
+    const tile = h('a', { class: 'tile', href: (SCE.site || '') + '/' + encodeURIComponent(m.username || ''), target: SCE.site ? '_blank' : null,
+      rel: SCE.site ? 'noopener' : null, title: m.topic || name, 'data-v': tileVersion(m) },
+      h('span', { class: 'shot' }, img),
+      h('span', { class: 'tags' },
+        rs && h('span', { class: 'tag ' + (rs === 'rec' ? 'recing' : 'recadded'), title: rs === 'rec' ? 'Recording on StreaMonitor now' : 'On the recorder, waiting for her stream', text: rs === 'rec' ? '● REC' : 'REC' }),
+        m.online === false && h('span', { class: 'tag off', text: 'OFFLINE' }),
+        m.isNew && h('span', { class: 'tag new', text: 'NEW' }),
+        m.isFav && h('span', { class: 'tag fav', text: '♥' }),
+        m.online !== false && m.status && m.status !== 'public' && !/^(off|idle)$/.test(m.status) &&
+          h('span', { class: 'tag', text: m.status === 'groupShow' ? 'Group' : m.status === 'p2p' ? 'Cam2cam' : m.status === 'virtualPrivate' ? 'Private' : m.status }),
+        m.isHd && h('span', { class: 'tag', text: 'HD' })),
+      h('div', { class: 'cap' },
+        h('div', { class: 'name', text: name }),
+        h('div', { class: 'meta' },
+          h('span', { text: m.online === false ? `offline${m.country ? ' · ' + m.country.toUpperCase() : ''}` : `${m.viewers} watching${m.country ? ' · ' + m.country.toUpperCase() : ''}` }),
+          m.privateRate ? h('span', { style: 'flex:none', text: `${fmt.amt(m.privateRate)}/min` }) : null),
+        m.menuHit ? h('div', { class: 'meta hit' },
+          h('span', { text: m.menuHit.activity }),
+          h('span', { style: 'flex:none', text: fmt.amt(m.menuHit.price) })) : null));
+    if (m.hls && m.online !== false) { // hover: play the live stream silently in the tile
+      tile.addEventListener('pointerenter', e => { if (e.pointerType !== 'touch') startLive(tile, m); });
+      tile.addEventListener('pointerleave', stopLive);
     }
+    return tile;
   }
 
   // ----- media gallery -----
-  let galGrid, galStatus, galTools, galItems = [];
-  const PLAY_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>';
+  // A justified grid (rows that fill the width, each tile in its own
+  // proportions) of which only the rows near the screen are in the document,
+  // so a conversation with thousands of items scrolls like one with twenty.
+  let galEl = null;   // the open gallery's parts
+  let galItems = [];  // what is shown, in order: the viewer walks this list
+  const GAL_HEAD = 44, GAL_FOOT = 96;
 
   function buildGallery() {
-    galTools = h('div', { class: 'tools' });
-    galStatus = h('div', { class: 'status' });
-    galGrid = h('div', { class: 'gal' });
-    viewEl = h('div', { class: 'full', role: 'dialog', 'aria-label': 'Conversation media' }, galTools, galStatus, galGrid);
+    const g = ui.gallery;
+    if (galEl && galEl.ro) galEl.ro.disconnect();
+    const set = (k, v) => { g[k] = v; saveGalleryPrefs(); renderGallery(); };
+    const chip = (v, t) => h('button', { class: 'chip', type: 'button', 'data-g': 'filter:' + v, onclick: () => set('filter', v) }, t, ' ', h('b'));
+    const sel = (k, label, opts) => h('select', { class: 'field', 'aria-label': label, title: label, 'data-g': k,
+      onchange: e => set(k, e.target.value || null) }, opts.map(([v, t]) => h('option', { value: v, text: t })));
+    const r = galEl = {
+      tools: h('div', { class: 'tools' }),
+      bar: h('div', { class: 'galf' + (g.more ? ' open' : '') }),
+      chips: { all: chip('all', 'All'), photo: chip('photo', 'Photos'), video: chip('video', 'Videos'), trailer: chip('trailer', 'Trailers'), locked: chip('locked', 'Locked') },
+      who: sel('peer', 'Whose media', []),
+      from: sel('from', 'Sent by', [['any', 'From both sides'], ['them', 'Sent to you'], ['me', 'Sent by you']]),
+      sort: sel('sort', 'Order', [['new', 'Newest first'], ['old', 'Oldest first']]),
+      group: sel('group', 'Grouping', [['none', 'One grid'], ['day', 'By day'], ['month', 'By month'], ['person', 'By person']]),
+      q: h('input', { class: 'field', type: 'search', placeholder: 'Search titles', value: g.q || '', 'data-g': 'q', 'aria-label': 'Search titles',
+        oninput: e => { g.q = e.target.value; renderGallery(); } }),
+      dedupe: h('button', { class: 'chip', type: 'button', text: 'Hide resent copies', 'data-g': 'dedupe', onclick: () => set('dedupe', !g.dedupe) }),
+      size: h('input', { type: 'range', min: '110', max: '360', step: '10', value: String(g.tile || 200), 'aria-label': 'Tile size', 'data-g': 'tile',
+        oninput: e => { g.tile = Number(e.target.value); saveGalleryPrefs(); galLayout(); galWindow(); } }),
+      moreBtn: h('button', { class: 'chip morebtn', type: 'button', 'data-g': 'more', 'aria-label': 'More filters',
+        onclick: () => { g.more = !g.more; r.bar.classList.toggle('open', g.more); galSyncBar(); } }, icon('filter'), h('b')),
+      status: h('div', { class: 'status' }),
+      scroll: h('div', { class: 'gal' }),
+      canvas: h('div', { class: 'gal-canvas' }),
+      foot: h('div', { class: 'gal-foot' }),
+      rows: new Map(), layout: [], width: 0, end: 0, live: false, counts: null, hidden: 0, people: [], raf: 0, moreAt: 0, moreTimer: 0, relay: 0,
+    };
+    put(r.bar, h('div', { class: 'kinds' }, r.chips.all, r.chips.photo, r.chips.video, r.chips.trailer, r.chips.locked), r.moreBtn,
+      h('div', { class: 'more' }, r.who, r.from, r.sort, r.group, r.q, r.dedupe, h('label', { class: 'size' }, 'Size', r.size)));
+    r.scroll.append(r.canvas);
+    r.scroll.addEventListener('scroll', () => {
+      if (r.raf) return;
+      r.raf = requestAnimationFrame(() => { r.raf = 0; galWindow(); galMore(); });
+    }, { passive: true });
+    // a new width (rotation, the window, a scrollbar coming in) is a new layout
+    if (globalThis.ResizeObserver) {
+      r.ro = new ResizeObserver(() => {
+        if (galEl !== r || !r.scroll.isConnected) { r.ro.disconnect(); return; }
+        if (r.scroll.clientWidth !== r.width) { galLayout(); galWindow(); }
+      });
+      r.ro.observe(r.scroll);
+    }
+    viewEl = h('div', { class: 'full', role: 'dialog', 'aria-label': 'Conversation media' }, r.tools, r.bar, r.status, r.scroll);
     root.append(viewEl);
     renderGallery();
     const s = SCE.media.state;
-    if (SCE.settings.mediaAutoLoad && !s.crawling && !s.done) SCE.media.loadAll();
+    if (SCE.settings.mediaAutoLoad && s.peerId && !s.crawling && !s.done) SCE.media.loadAll();
   }
 
   const dayKey = iso => { const d = new Date(iso); return isNaN(d) ? '' : d.toISOString().slice(0, 10); };
@@ -6307,82 +7480,241 @@
     previewing = null;
   }
 
+  const monthLabel = key => {
+    const d = new Date(key + '-15T12:00:00');
+    return !key || isNaN(d) ? 'Unknown date' : d.toLocaleDateString([], { month: 'long', year: 'numeric' });
+  };
+  const personName = peer => SCE.media.nameOf(peer) || (peer ? `Model ${peer}` : 'Unknown');
+
   function renderGallery() {
-    if (ui.view !== 'gallery' || !galGrid) return;
-    const M = SCE.media, s = M.state, g = ui.gallery;
-    const all = [...s.items.values()];
-    const counts = {
-      all: all.length,
-      video: all.filter(i => i.type === 'video').length,
-      photo: all.filter(i => i.type === 'photo').length,
-      trailer: all.filter(i => i.type === 'video' && !i.stream && i.trailer).length,
-    };
-    let { items, hidden } = M.list(g);
-    const q = (g.q || '').trim().toLowerCase();
-    if (q) items = items.filter(it => (it.title || '').toLowerCase().includes(q));
-    galItems = items;
-    stopPreview();
+    if (ui.view !== 'gallery' || !galEl) return;
+    const r = galEl, M = SCE.media, s = M.state, g = ui.gallery;
+    const people = r.people = M.people();
+    if (g.peer && g.peer !== '*' && !people.some(p => p.peerId === g.peer)) g.peer = null;
+    const cur = s.peerId ? String(s.peerId) : '';
+    // nothing open on the site: show what was collected before
+    const scope = r.scope = g.peer || (cur ? null : people.length ? '*' : null);
+    r.live = !!cur && (!scope || scope === '*' || scope === cur);
+    const res = M.list({ filter: g.filter, dedupe: g.dedupe, sort: g.sort, peer: scope, from: g.from, q: g.q });
+    galItems = res.items; r.counts = res.counts; r.hidden = res.hidden;
+    const n = galItems.length;
+    const one = scope && scope !== '*' ? scope : scope ? '' : cur;
 
-    clear(galTools);
-    galTools.append(
+    clear(r.tools);
+    put(r.tools,
       h('h1', { text: 'Media' }),
-      // whose conversation this is, so a count is never read as somebody else's
-      (() => { const who = s.peerId && SCE.inbox ? SCE.inbox.nameOf(s.peerId) : ''; const name = who || SCE.modelNames[s.peerId] || (s.peerId ? `Model ${s.peerId}` : '');
-        return name ? h('span', { class: 'pill', title: 'The conversation these came from', text: name }) : null; })(),
-      ...[['video', 'Videos'], ['photo', 'Photos'], ['trailer', 'Trailers'], ['all', 'Everything']].map(([v, t]) =>
-        h('button', { class: 'chip' + (g.filter === v ? ' on' : ''), 'aria-pressed': String(g.filter === v),
-          onclick: () => { g.filter = v; renderGallery(); } }, t, ' ', h('b', { text: String(counts[v]) }))),
-      h('input', { class: 'field', style: 'width:170px', type: 'search', placeholder: 'Search titles', value: g.q || '',
-        'aria-label': 'Search titles', oninput: e => { g.q = e.target.value; renderGallery(); } }),
-      h('button', { class: 'chip' + (g.dedupe ? ' on' : ''), text: 'Hide resent copies', 'aria-pressed': String(g.dedupe),
-        onclick: () => { g.dedupe = !g.dedupe; renderGallery(); } }),
-      h('button', { class: 'chip' + (g.byDay ? ' on' : ''), text: 'By day', title: 'Group into day sections instead of one grid', 'aria-pressed': String(!!g.byDay),
-        onclick: () => { g.byDay = !g.byDay; saveGalleryPrefs(); renderGallery(); } }),
-      h('label', { class: 'size' }, 'Size',
-        h('input', { type: 'range', min: '160', max: '420', step: '20', value: String(g.tile || 240), 'aria-label': 'Tile size',
-          oninput: e => { g.tile = Number(e.target.value); galGrid.style.setProperty('--tile', g.tile + 'px'); saveGalleryPrefs(); } })),
+      // whose these are, so a count is never read as somebody else's
+      scope === '*' ? h('span', { class: 'pill', text: `${people.length} ${people.length === 1 ? 'person' : 'people'}` })
+        : one ? h('span', { class: 'pill', title: 'The conversation these came from', text: personName(one) }) : null,
       h('span', { class: 'sp' }),
-      s.crawling
-        ? h('button', { class: 'btn', text: `Stop · ${s.pages} pages`, onclick: () => M.stop() })
-        : h('button', { class: 'btn' + (s.done ? '' : ' primary'), text: s.done ? 'Check for new' : 'Load whole history', onclick: () => M.resume() }),
-      h('button', { class: 'btn quiet', text: 'Forget', title: 'Delete the saved list for this conversation', onclick: () => { M.forget(); SCE.toast('Saved media list deleted'); } }),
-      h('button', { class: 'x', text: '✕', 'aria-label': 'Close', onclick: () => setView(null) }));
-    galGrid.style.setProperty('--tile', (g.tile || 240) + 'px');
+      !r.live || s.done ? null : s.crawling
+        ? h('button', { class: 'btn', text: `Stop · ${s.pages} page${s.pages === 1 ? '' : 's'}`, 'data-g': 'stop', onclick: () => M.stop() })
+        : h('button', { class: 'btn primary', text: 'Load whole history', 'data-g': 'load',
+          title: 'Read every older message now, instead of as you scroll', onclick: () => M.resume() }),
+      one ? h('button', { class: 'btn quiet', text: 'Forget', title: 'Delete the saved list of this conversation', 'data-g': 'forget',
+        onclick: () => { M.forget(one); SCE.toast('Saved media list deleted'); } }) : null,
+      closeBtn(() => setView(null), 'Close the gallery'));
+    galSyncBar();
+    const part = !r.live ? 'from the saved list' : s.crawling || s.loading ? 'reading older messages…'
+      : s.done ? 'whole conversation read' : 'older messages load as you scroll';
+    r.status.textContent = !cur && !people.length ? 'Open a private conversation first.'
+      : `${n} item${n === 1 ? '' : 's'}` + (res.hidden ? ` · ${res.hidden} resent cop${res.hidden > 1 ? 'ies' : 'y'} hidden` : '') +
+        ` · ${part}` + (r.live && s.note ? ` · ${s.note}` : '');
+    galLayout();
+    galWindow();
+    if (lbEl) lbSync(); // the list under the open viewer changed
+    galMore();
+  }
 
-    galStatus.textContent = !s.peerId ? 'Open a private conversation first.' :
-      `${items.length} item${items.length === 1 ? '' : 's'}` + (hidden ? ` · ${hidden} resent cop${hidden > 1 ? 'ies' : 'y'} hidden` : '') +
-      ` · ${s.crawling ? 'loading older messages…' : s.done ? 'whole conversation loaded' : 'only part of the history loaded'}` +
-      (s.note ? ` · ${s.note}` : '');
-
-    clear(galGrid);
-    if (!items.length) {
-      galGrid.append(h('div', { class: 'gal-empty', text: s.crawling || s.loading ? 'Loading…' :
-        q ? 'No titles match.' : s.done ? 'Nothing of this kind in the conversation.' : 'Nothing yet. Load the whole history to go through every message.' }));
-      return;
+  // the filter bar is built once and kept in step: a redraw never takes the
+  // focus (or an open list) away from the control in use
+  function galSyncBar() {
+    const r = galEl, g = ui.gallery, s = SCE.media.state, c = r.counts || {};
+    const active = host.shadowRoot.activeElement;
+    for (const k in r.chips) {
+      const b = r.chips[k], on = g.filter === k;
+      b.classList.toggle('on', on); b.setAttribute('aria-pressed', String(on));
+      b.lastChild.textContent = String(c[k] || 0);
     }
-
-    if (!g.byDay) {
-      // one grid, newest first; each tile carries its day
-      galGrid.append(h('div', { class: 'gal-grid' }, items.map((it, i) => tileFor(it, i, true))));
-      return;
+    r.dedupe.classList.toggle('on', !!g.dedupe); r.dedupe.setAttribute('aria-pressed', String(!!g.dedupe));
+    // who: the open conversation, everybody, then each person saved before
+    const cur = s.peerId ? String(s.peerId) : '';
+    const opts = [];
+    if (cur) opts.push(['', `This conversation · ${s.items.size}`]);
+    if (r.people.length > 1 || (!cur && r.people.length)) opts.push(['*', `Everyone · ${r.people.reduce((a, p) => a + p.count, 0)}`]);
+    for (const p of r.people) if (!p.live) opts.push([p.peerId, `${personName(p.peerId)} · ${p.count}`]);
+    const sig = opts.map(o => o.join('=')).join('|');
+    if (r.whoSig !== sig && active !== r.who) {
+      r.whoSig = sig; clear(r.who);
+      for (const [v, t] of opts) r.who.append(h('option', { value: v, text: t }));
     }
-    // group by day, newest first
-    const groups = new Map();
+    r.who.hidden = opts.length < 2;
+    if (active !== r.who) r.who.value = r.scope || '';
+    r.from.value = g.from; r.sort.value = g.sort; r.group.value = g.group;
+    if (active !== r.q && r.q.value !== (g.q || '')) r.q.value = g.q || '';
+    if (active !== r.size) r.size.value = String(g.tile || 200);
+    // on a phone the second row is folded away: say how much of it is in use
+    const used = (g.from !== 'any') + (g.sort !== 'new') + (g.group !== 'none') + (g.q ? 1 : 0) + (r.scope ? 1 : 0) + (g.dedupe ? 0 : 1);
+    r.moreBtn.lastChild.textContent = used ? String(used) : '';
+    r.moreBtn.classList.toggle('on', !!g.more); r.moreBtn.setAttribute('aria-expanded', String(!!g.more));
+  }
+
+  const galAr = it => Math.min(1.9, Math.max(0.56, it.ar || (it.type === 'video' ? 1.33 : 0.75)));
+  const tileSig = it => `${it.key}~${SCE.media.isLocked(it) ? 1 : 0}${it.bought ? 1 : 0}~${(it.thumb || '').slice(-24)}`;
+
+  function galGroups() {
+    const mode = ui.gallery.group, items = galItems;
+    if (!items.length) return [];
+    if (!mode || mode === 'none') return [{ label: null, idxs: items.map((_, i) => i) }];
+    const keyOf = mode === 'person' ? it => String(it.peerId || '') : mode === 'month' ? it => dayKey(it.createdAt).slice(0, 7) : it => dayKey(it.createdAt);
+    const label = mode === 'person' ? personName : mode === 'month' ? monthLabel : dayLabel;
+    const map = new Map();
     items.forEach((it, i) => {
-      const k = dayKey(it.createdAt);
-      if (!groups.has(k)) groups.set(k, []);
-      groups.get(k).push(i);
+      const k = keyOf(it);
+      let grp = map.get(k);
+      if (!grp) map.set(k, grp = { label: label(k), idxs: [] });
+      grp.idxs.push(i);
     });
-    for (const [k, idxs] of groups) {
-      const section = h('section', null,
-        h('div', { class: 'gal-day' }, h('b', { text: dayLabel(k) }), h('span', { text: `${idxs.length}` })),
-        h('div', { class: 'gal-grid' }, idxs.map(i => tileFor(items[i], i))));
-      galGrid.append(section);
+    // by person: the open conversation first, the others as the order has them
+    const cur = String(SCE.media.state.peerId || '');
+    if (mode === 'person' && cur && map.has(cur)) { const first = map.get(cur); map.delete(cur); return [first, ...map.values()]; }
+    return [...map.values()];
+  }
+
+  // Where every row goes. Tiles are added to a row until it is as wide as the
+  // grid at the wanted height, then the row's height gives a little so that it
+  // fits exactly: nothing is cropped to a fixed shape.
+  function galLayout() {
+    const r = galEl;
+    if (!r) return;
+    const g = ui.gallery, W = r.scroll.clientWidth;
+    r.width = W;
+    const narrow = W < 600, pad = narrow ? 4 : 12, gap = narrow ? 3 : 6;
+    const inner = Math.max(100, W - pad * 2);
+    const target = Math.max(80, Math.min(g.tile || 200, narrow ? inner * 0.48 : 1e4));
+    const rows = [];
+    let y = pad;
+    const flush = (cells, sum, last) => {
+      let hgt = (inner - gap * (cells.length - 1)) / sum;
+      const loose = last && hgt > target * 1.25; // a short last row keeps the size of the others
+      if (loose) hgt = target;
+      hgt = Math.round(hgt);
+      rows.push({ top: y, h: hgt, loose, cells, sig: `${y}|${hgt}|${loose ? 1 : 0}|` + cells.map(c => tileSig(galItems[c.i])).join(',') });
+      y += hgt + gap;
+    };
+    for (const grp of galGroups()) {
+      if (grp.label != null) {
+        rows.push({ top: y, h: GAL_HEAD, label: grp.label, count: grp.idxs.length, sig: `h|${y}|${grp.label}|${grp.idxs.length}` });
+        y += GAL_HEAD;
+      }
+      let cells = [], sum = 0;
+      for (const i of grp.idxs) {
+        const a = galAr(galItems[i]);
+        cells.push({ i, a }); sum += a;
+        if (sum * target + gap * (cells.length - 1) >= inner) { flush(cells, sum, false); cells = []; sum = 0; }
+      }
+      if (cells.length) flush(cells, sum, true);
+    }
+    r.layout = rows; r.pad = pad; r.gap = gap; r.end = y;
+    galFoot();
+  }
+
+  // the end of the list: what is still coming, what went wrong, or that this is all
+  function galFoot() {
+    const r = galEl, M = SCE.media, s = M.state, g = ui.gallery, n = galItems.length;
+    const old = r.scroll.querySelector(':scope > .empty');
+    if (old) old.remove();
+    clear(r.foot);
+    const busy = r.live && (s.loading || s.crawling);
+    const pages = `${s.pages} page${s.pages === 1 ? '' : 's'}`;
+    if (!n) {
+      r.canvas.style.height = '0px';
+      r.foot.remove();
+      const narrowed = g.filter !== 'all' || g.from !== 'any' || !!g.q;
+      const reset = () => { g.filter = 'all'; g.from = 'any'; g.q = ''; saveGalleryPrefs(); renderGallery(); };
+      r.scroll.append(
+        !s.peerId && !r.people.length ? emptyState('No conversation open', 'Open a private conversation on the site and its photos and videos are collected here.')
+        : busy ? h('div', { class: 'empty' }, h('span', { class: 'spin' }), h('span', { text: `Reading the conversation… ${pages} so far` }))
+        : r.live && s.failed ? emptyState('Could not read the conversation', s.note || 'The site did not answer.',
+          h('button', { class: 'btn primary', text: 'Try again', 'data-g': 'retry', onclick: () => M.more() }))
+        : narrowed ? emptyState(g.q ? 'Nothing matches' : 'Nothing of this kind', g.q ? 'No title or name holds these letters.' : 'Nothing here fits what is picked above.',
+          h('button', { class: 'btn quiet', text: 'Show everything', 'data-g': 'reset', onclick: reset }))
+        : r.live && !s.done ? emptyState('Nothing yet', 'No photo or video in the messages read so far.',
+          h('button', { class: 'btn primary', text: 'Load whole history', onclick: () => M.resume() }))
+        : emptyState('No photos or videos', 'Nothing of the kind was sent in this conversation.'));
+      return;
+    }
+    r.canvas.style.height = (r.end + GAL_FOOT) + 'px';
+    r.foot.style.top = r.end + 'px'; r.foot.style.height = GAL_FOOT + 'px';
+    const count = `${n} item${n === 1 ? '' : 's'}`;
+    if (!r.live) put(r.foot, h('span', { text: `${count} · from the saved list` }));
+    else if (busy) put(r.foot, h('span', { class: 'spin' }), h('span', { text: `Reading older messages… ${pages} so far` }));
+    else if (s.failed) put(r.foot, h('span', { class: 'note bad', style: 'margin:0', text: `${s.note || 'The site did not answer'}.` }),
+      h('button', { class: 'btn', text: 'Try again', 'data-g': 'retry', onclick: () => M.more() }));
+    else if (!s.done) put(r.foot, h('span', { text: 'Older messages load as you get here.' }),
+      h('button', { class: 'btn quiet', text: 'Load more', 'data-g': 'more-page', onclick: () => M.more() }));
+    else put(r.foot, h('span', { text: `That is all of it · ${count}` }));
+    if (!r.foot.isConnected) r.canvas.append(r.foot);
+  }
+
+  // Put the rows around the screen into the document and take the others out.
+  function galWindow() {
+    const r = galEl;
+    if (!r || !r.scroll.isConnected) return;
+    const L = r.layout, top = r.scroll.scrollTop - 600, bot = r.scroll.scrollTop + r.scroll.clientHeight + 900;
+    let lo = 0, hi = L.length;
+    while (lo < hi) { const m = (lo + hi) >> 1; if (L[m].top + L[m].h < top) lo = m + 1; else hi = m; }
+    const keep = new Set();
+    for (let k = lo; k < L.length && L[k].top <= bot; k++) {
+      keep.add(L[k].sig);
+      if (!r.rows.has(L[k].sig)) { const el = galRow(L[k]); r.rows.set(L[k].sig, el); r.canvas.append(el); }
+    }
+    for (const [sig, el] of r.rows) {
+      if (keep.has(sig)) continue;
+      if (previewing && el.contains(previewing.tile)) stopPreview();
+      el.remove(); r.rows.delete(sig);
     }
   }
+  function galRow(row) {
+    const r = galEl;
+    if (row.label != null) {
+      return h('div', { class: 'gal-day', style: `top:${row.top}px;height:${row.h}px` }, h('b', { text: row.label }), h('span', { text: String(row.count) }));
+    }
+    return h('div', { class: 'gal-row', style: `top:${row.top}px;height:${row.h}px;left:${r.pad}px;right:${r.pad}px;gap:${r.gap}px` },
+      row.cells.map(c => galTile(galItems[c.i], row.loose ? `flex:none;width:${Math.round(c.a * row.h)}px` : `flex:${c.a} 1 0%`, c.a * row.h)));
+  }
+  // a thumbnail told us the real proportions of an item the site gave none for
+  function galRelayoutSoon() {
+    const r = galEl;
+    if (!r || r.relay) return;
+    r.relay = setTimeout(() => { r.relay = 0; if (galEl === r && ui.view === 'gallery') { galLayout(); galWindow(); } }, 300);
+  }
+  // Near the end of what is loaded, read one more page of the conversation.
+  // Pages without media add nothing to the grid, so this runs again after every
+  // page until the screen is full or the first message is reached.
+  function galMore() {
+    const r = galEl, M = SCE.media, s = M.state;
+    if (!r || ui.view !== 'gallery' || !r.live || s.done || s.loading || s.crawling || s.failed) return;
+    if (r.scroll.scrollHeight - r.scroll.scrollTop - r.scroll.clientHeight > 1000) return;
+    const wait = 300 - (Date.now() - r.moreAt); // be gentle on the server
+    if (wait > 0) { if (!r.moreTimer) r.moreTimer = setTimeout(() => { r.moreTimer = 0; galMore(); }, wait + 10); return; }
+    r.moreAt = Date.now();
+    M.more();
+  }
+  // after the viewer: the grid stands where the viewer left off
+  function galReveal(it) {
+    const r = galEl;
+    if (!r || ui.view !== 'gallery' || !r.scroll.isConnected) return;
+    const i = galItems.indexOf(it);
+    const row = i < 0 ? null : r.layout.find(x => x.cells && x.cells.some(c => c.i === i));
+    if (!row) return;
+    const st = r.scroll.scrollTop, vh = r.scroll.clientHeight;
+    if (row.top < st || row.top + row.h > st + vh) { r.scroll.scrollTop = Math.max(0, row.top - (vh - row.h) / 2); galWindow(); }
+  }
+
   function saveGalleryPrefs() {
     const g = ui.gallery;
-    try { localStorage.setItem('sce:gallery', JSON.stringify({ tile: g.tile, byDay: g.byDay, filter: g.filter, dedupe: g.dedupe })); } catch (e) {}
+    try { localStorage.setItem('sce:gallery', JSON.stringify({ tile: g.tile, filter: g.filter, dedupe: g.dedupe, sort: g.sort, group: g.group, from: g.from })); } catch (e) {}
   }
 
   // A picture that falls back through what the site gave us, and ends on a
@@ -6394,34 +7726,72 @@
     const fail = () => {
       at++;
       if (at < list.length) { img.src = list[at]; return; }
-      img.remove();
       const ph = h('span', { class: 'ph' }, h('span', { text: label || '' }));
-      if (img.parentElement) img.parentElement.append(ph);
+      if (img.parentElement) img.replaceWith(ph); else img.remove();
     };
     img.addEventListener('error', fail);
     if (!list.length) { setTimeout(fail, 0); } else img.src = list[0];
     return img;
   }
 
-  function tileFor(it, i, withDay) {
-    const vid = it.type === 'video';
-    const paid = it.access === 'paid' || it.cost > 0;
-    const locked = vid && !it.stream;
-    const price = paid ? (it.bought ? 'Bought' : it.cost ? fmt.amt(it.cost) : 'Paid') : 'Free';
-    const tile = h('button', { class: 'gt' + (vid && it.duration > 240 ? ' wide' : ''), title: it.title || (vid ? 'Video' : 'Photo'),
-      'aria-label': `${vid ? 'Video' : 'Photo'}${it.title ? ', ' + it.title : ''}, ${price}`, onclick: () => openLightbox(i) },
-      picture([it.thumb, !vid && it.full, it.trailer && !vid ? it.trailer : null],
-        vid ? (dur(it.duration) ? 'Video · ' + dur(it.duration) : 'Video') : 'Photo'),
+  // A tile's picture: the preview, then the smaller thumbnail, then (photos)
+  // the file itself. When every link is dead the message is read again for
+  // fresh ones — two of those at a time at most, the redraw that follows
+  // mends the rest — and only then does the placeholder show.
+  let galRenewing = 0;
+  function galThumb(it, label) {
+    const M = SCE.media;
+    const list = [it.thumb, it.micro, it.type === 'photo' && !M.isLocked(it) ? it.full : ''].filter((u, k, a) => u && a.indexOf(u) === k);
+    const img = h('img', { loading: 'lazy', decoding: 'async', alt: '', draggable: false });
+    let at = 0, renewed = false;
+    const giveUp = () => {
+      const ph = h('span', { class: 'ph' }, h('span', { text: label || '' }));
+      if (img.parentElement) img.replaceWith(ph);
+    };
+    img.addEventListener('load', () => {
+      img.classList.add('in');
+      if (!it.ar && img.naturalWidth > 1 && img.naturalHeight > 1) { it.ar = Math.round(img.naturalWidth / img.naturalHeight * 1000) / 1000; galRelayoutSoon(); }
+    });
+    img.addEventListener('error', async () => {
+      if (++at < list.length) { img.src = list[at]; return; }
+      if (renewed || galRenewing >= 2 || !it.msgId) { giveUp(); return; }
+      renewed = true; galRenewing++;
+      let res = null;
+      try { res = await M.refresh(it); } finally { galRenewing--; }
+      if (res && res.changed && it.thumb && img.isConnected) img.src = it.thumb; else giveUp();
+    });
+    if (list.length) img.src = list[0]; else setTimeout(giveUp, 0);
+    return img;
+  }
+
+  function galTile(it, style, w) {
+    const M = SCE.media, vid = it.type === 'video', paid = M.isPaid(it);
+    // a locked video that comes with its trailer is watchable: shown clear,
+    // tagged "Trailer", and it plays the trailer — not hidden behind a lock
+    const trailer = vid && !it.stream && !!it.trailer;
+    const locked = M.isLocked(it) && !trailer;
+    const what = vid ? 'Video' : 'Photo';
+    const price = !paid ? '' : it.bought ? 'Bought' : it.cost ? fmt.amt(it.cost) : 'Paid';
+    const who = galEl && galEl.scope === '*' ? personName(it.peerId) : '';
+    const when = [dayLabel(dayKey(it.createdAt)), clock(it.createdAt)].filter(Boolean).join(', ');
+    const tile = h('button', { class: 'gt' + (locked ? ' locked' : ''), type: 'button', 'data-key': it.key,
+      style: style + (it.color ? `;background:${it.color}` : ''),
+      title: [it.title || what, who, when].filter(Boolean).join(' · '),
+      'aria-label': `${locked ? 'Locked ' + what.toLowerCase() : what}${it.title ? ', ' + it.title : ''}${who ? ', ' + who : ''}, ${when}${price ? ', ' + price : ''}`,
+      onclick: () => openLightbox(galItems.indexOf(it)) },
+      galThumb(it, vid ? (dur(it.duration) ? 'Video · ' + dur(it.duration) : 'Video') : 'Photo'),
       h('span', { class: 'top' },
-        h('span', { class: 'tag', text: vid ? (dur(it.duration) || 'Video') : 'Photo' }),
-        h('span', { class: 'tag' + (paid && !it.bought ? '' : ' new'), text: price })),
-      vid && !locked && (() => { const p = h('span', { class: 'play' }); p.innerHTML = PLAY_SVG; return p; })(),
-      locked && h('span', { class: 'lock' }, h('span', { text: it.trailer ? 'Trailer' : 'Locked' })),
-      h('span', { class: 'bot' },
-        h('span', { class: 'ttl', text: it.title || '' }),
-        h('span', { class: 'tm', text: (withDay ? dayLabel(dayKey(it.createdAt)) + ' · ' : '') + clock(it.createdAt) })));
+        // a trailer gets one tag (narrow tiles have no room for two)
+        trailer ? h('span', { class: 'tag paid', title: `Trailer only: the whole video is locked${price && !it.bought ? ' · ' + price : ''}` },
+            icon('play'), w >= 150 && price && !it.bought ? `Trailer · ${price}` : 'Trailer')
+          : vid ? h('span', { class: 'tag' }, icon('play'), dur(it.duration) || 'Video') : h('span'),
+        !trailer && price && !locked ? h('span', { class: 'tag' + (it.bought ? ' new' : ' paid'), text: price }) : null),
+      // locked: said on the tile, with what it costs — never a broken picture
+      locked && h('span', { class: 'lock' }, h('i', null, icon('lock')),
+        w >= 84 ? (it.cost ? h('b', { text: fmt.amt(it.cost) }) : h('span', { text: it.trailer ? 'Trailer' : 'Locked' })) : null),
+      w >= 120 && (it.title || who) ? h('span', { class: 'bot' }, h('span', { class: 'ttl', text: it.title || who })) : null);
     if (vid && (it.stream || it.trailer)) {
-      tile.addEventListener('pointerenter', () => startPreview(tile, it));
+      tile.addEventListener('pointerenter', e => { if (e.pointerType !== 'touch') startPreview(tile, it); });
       tile.addEventListener('pointerleave', stopPreview);
       tile.addEventListener('focus', () => startPreview(tile, it));
       tile.addEventListener('blur', stopPreview);
@@ -6429,115 +7799,521 @@
     return tile;
   }
 
-  // ----- lightbox -----
-  let lbIndex = 0, hls = null;
+  // ----- viewer -----
+  // One viewer for as long as it is open: stepping swaps the picture inside
+  // it, so the bar and the filmstrip stay where they are. lb holds its parts
+  // and what is on show; lb.token changes with every step so that a slow
+  // load from the picture before never lands on the one after.
+  let lb = null;
+  const blobUrls = new Set(); // downloads handed to the browser, let go of soon after
 
+  function lbDrop() { // stop what is on show and let go of it
+    if (lb.hls) { try { lb.hls.destroy(); } catch (e) {} lb.hls = null; }
+    if (lb.video) { const v = lb.video; try { v.pause(); v.removeAttribute('src'); v.load(); } catch (e) {} lb.video = null; }
+    lb.img = null; lb.token++;
+    clearTimeout(lb.tapTimer);
+    clear(lb.slide);
+    lb.note.hidden = true; clear(lb.note);
+    lb.busy.hidden = true;
+  }
   function closeLightbox() {
-    if (hls) { try { hls.destroy(); } catch (e) {} hls = null; }
-    if (lbEl) {
-      const v = lbEl.querySelector('video');
-      if (v) { v.pause(); v.removeAttribute('src'); v.load(); }
-      lbEl.remove(); lbEl = null;
-    }
+    if (!lbEl) return;
+    const it = lb.it;
+    lbDrop();
+    for (const im of lb.pre.values()) im.src = '';
+    lb.pre.clear();
+    lbEl.remove(); lbEl = null; lb = null;
+    galReveal(it);
   }
   function stepLightbox(d) {
-    const n = lbIndex + d;
-    if (n >= 0 && n < galItems.length) openLightbox(n);
+    if (!lb) return false;
+    const n = lb.i + d;
+    if (n < 0 || n >= galItems.length) return false;
+    lbShow(n);
+    return true;
+  }
+  const lbSnap = () => { lb.slide.classList.add('snap'); lb.slide.style.transform = ''; lbEl.style.removeProperty('--fade'); };
+  const lbBusy = on => { if (lb) lb.busy.hidden = !on; };
+  // a line over the picture when something did not work, with the way out
+  function lbNote(text, action, fn) {
+    clear(lb.note);
+    lb.note.hidden = !text;
+    if (text) put(lb.note, h('span', { text }), action && h('button', { class: 'btn', type: 'button', text: action, onclick: fn }));
+  }
+  function lbToChat(it) {
+    const M = SCE.media, peer = String(it.peerId || M.state.peerId || '');
+    // the open conversation is right under the gallery
+    if (peer && peer === String(M.state.peerId || '')) { closeLightbox(); setView(null); return; }
+    const name = M.nameOf(peer);
+    if (SCE.openPeer) SCE.openPeer(peer, name);
+    else if (name) window.open(`${location.origin}/${encodeURIComponent(name)}`, '_blank', 'noopener');
+    else SCE.toast('Her name is not known yet. Open the conversation from the site’s messages.');
   }
 
+  // Save the file under a name that says whose it is and when it was sent.
+  // The file is fetched first, so the name sticks and the type the server
+  // states picks the extension; a link that ran out is renewed once.
+  function saveAs(href, name, tab) {
+    const a = h('a', { href, download: name, rel: 'noopener' });
+    if (tab) a.target = '_blank';
+    a.style.display = 'none';
+    document.body.append(a); a.click(); a.remove();
+  }
   async function download(it, btn) {
-    const M = SCE.media, url = M.downloadUrl(it);
+    const M = SCE.media;
+    let url = M.downloadUrl(it);
     if (!url) return;
-    if (/\.m3u8(\?|$)/i.test(url)) {
-      try { await navigator.clipboard.writeText(url); SCE.toast('Stream link copied. Save it with VLC or yt-dlp.'); }
+    if (/\.m3u8(\?|$)/i.test(url)) { // a playlist of pieces, not one file
+      try { await navigator.clipboard.writeText(url); SCE.toast('This one is a stream. Its link is copied: save it with VLC or yt-dlp.'); }
       catch (e) { window.open(url, '_blank', 'noopener'); }
       return;
     }
-    if (btn) { btn.disabled = true; btn.textContent = 'Saving…'; }
+    const kids = btn ? [...btn.childNodes] : [];
+    if (btn) { btn.disabled = true; clear(btn); btn.append(h('span', { class: 'spin' })); }
+    // a blob, null when the server refused (the link ran out), undefined when
+    // the file cannot be read from this page at all
+    const grab = async u => {
+      let refused = false;
+      for (const credentials of ['omit', 'include']) {
+        try {
+          const res = await fetch(u, { credentials });
+          if (res.ok) return await res.blob();
+          if (res.status >= 400 && res.status < 500) refused = true;
+        } catch (e) {}
+      }
+      return refused ? null : undefined;
+    };
     try {
-      const blob = await (await fetch(url, { credentials: 'include' })).blob();
-      const a = h('a', { href: URL.createObjectURL(blob), download: M.fileName(it) });
-      document.body.append(a); a.click(); a.remove();
-      setTimeout(() => URL.revokeObjectURL(a.href), 15000);
-    } catch (e) {
-      window.open(url, '_blank', 'noopener');
+      let blob = await grab(url);
+      if (blob === null) {
+        const res = await M.refresh(it);
+        if (res && res.changed && M.downloadUrl(it)) { url = M.downloadUrl(it); blob = await grab(url); }
+      }
+      if (blob) {
+        const href = URL.createObjectURL(blob);
+        blobUrls.add(href);
+        saveAs(href, M.fileName(it, blob.type));
+        setTimeout(() => { URL.revokeObjectURL(href); blobUrls.delete(href); }, 30000);
+      } else if (blob === null) SCE.toast('The site no longer gives this file out.', 'bad');
+      else saveAs(url, M.fileName(it), true); // the browser saves it itself, or shows it in a tab
     } finally {
-      if (btn) { btn.disabled = false; btn.textContent = 'Download'; }
+      if (btn) { btn.disabled = false; clear(btn); btn.append(...kids); }
     }
   }
 
   function openLightbox(i) {
-    closeLightbox();
-    lbIndex = i;
-    const it = galItems[i];
-    if (!it) return;
-    const M = SCE.media;
-    const src = it.stream || it.trailer || '';
+    if (!galItems[i]) return;
+    stopPreview();
+    if (!lbEl) buildLightbox();
+    lbShow(i);
+  }
+
+  function buildLightbox() {
+    const slide = h('div', { class: 'slide' });
     const stage = h('div', { class: 'stage' });
-    const what = it.type === 'photo' ? 'Photo'
-      : (it.title || 'Video') + (it.duration ? ` · ${dur(it.duration)}` : '') + (!it.stream && it.trailer ? ' · trailer only' : '');
+    const prev = h('button', { class: 'nav prev', type: 'button', 'aria-label': 'Previous', title: 'Previous (←)', onclick: () => stepLightbox(-1) }, icon('back'));
+    const next = h('button', { class: 'nav next', type: 'button', 'aria-label': 'Next', title: 'Next (→)', onclick: () => stepLightbox(1) }, icon('chev'));
+    const busy = h('div', { class: 'lb-spin', hidden: true }, h('span', { class: 'spin' }));
+    const note = h('div', { class: 'lb-note', hidden: true, role: 'alert' });
+    const title = h('h1'), sub = h('span', { class: 'muted small' }), acts = h('div', { class: 'lb-acts' });
+    const side = h('div', { class: 'side' }), strip = h('div', { class: 'strip' });
+    put(stage, slide, prev, next, busy, note);
+    lbEl = h('div', { class: 'lb' + (ui.gallery.info ? ' info' : ''), role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Viewer', tabIndex: -1 },
+      h('div', { class: 'tools' }, h('div', { class: 'who' }, title, sub), acts, closeBtn(closeLightbox, 'Close the viewer (Esc)')),
+      h('div', { class: 'lb-mid' }, stage, side),
+      strip);
+    lb = { i: 0, it: null, token: 0, slide, stage, prev, next, busy, note, title, sub, acts, side, strip,
+      img: null, video: null, hls: null, scale: 1, tx: 0, ty: 0, pre: new Map(), tapTimer: 0, sLo: 0, sHi: -1, zoomTo: null };
+    lbGestures(stage);
+    root.append(lbEl);
+    // the keys belong to the viewer from here on, not to the tile that opened it
+    try { lbEl.focus({ preventScroll: true }); } catch (e) {}
+  }
 
-    if (it.type === 'photo') {
-      stage.append(h('img', { src: it.full || it.thumb, alt: '' }));
-    } else if (!src) {
-      stage.append(h('div', { class: 'msg', text: 'This video is locked. The site only hands out the file after you buy it in the chat.' }));
-    } else {
-      const v = h('video', { controls: true, autoplay: true, playsInline: true, poster: it.thumb || '' });
-      stage.append(v);
-      const isHls = /\.m3u8(\?|$)/i.test(src);
-      if (!isHls || v.canPlayType('application/vnd.apple.mpegurl')) {
-        v.src = src;
-      } else if (globalThis.Hls && globalThis.Hls.isSupported()) {
-        hls = new globalThis.Hls({ enableWorker: false });
-        hls.loadSource(src);
-        hls.attachMedia(v);
-      } else {
-        v.remove();
-        stage.append(h('div', { class: 'msg', text: 'This browser cannot play this stream here. Use Copy link and open it in VLC.' }));
-      }
+  function lbShow(i) {
+    const M = SCE.media, it = galItems[i];
+    if (!it || !lb) return;
+    lbDrop();
+    lb.i = i; lb.it = it; lb.scale = 1; lb.tx = lb.ty = 0;
+    lb.slide.className = 'slide'; lb.slide.style.transform = '';
+    lbEl.style.removeProperty('--fade');
+    if (it.type !== 'video') lbPhoto(it);
+    else if (it.stream || it.trailer) lbVideo(it);
+    else lbLocked(it);
+    lbChrome(false);
+    lbPreload(i + 1); lbPreload(i - 1);
+    // a control that just went away (a disabled arrow) must not take the keys with it
+    const a = host.shadowRoot.activeElement;
+    if (!a || a.disabled || !lbEl.contains(a)) { try { lbEl.focus({ preventScroll: true }); } catch (e) {} }
+  }
+
+  // what a locked item shows instead of a broken picture: that it is locked,
+  // what it costs, and the way to the chat where it is bought
+  function lockCard(it) {
+    const vid = it.type === 'video';
+    return h('div', { class: 'lockcard' },
+      h('i', null, icon('lock')),
+      h('b', { text: vid ? 'This video is locked' : 'This photo is locked' }),
+      it.cost ? h('span', { class: 'gold', text: `${fmt.amt(it.cost)} · ${fmt.alt(it.cost)}` }) : null,
+      h('span', { text: 'The site hands the file out once it is unlocked in the chat. After that it opens here.' }),
+      h('div', { class: 'acts' },
+        h('button', { class: 'btn primary', type: 'button', text: 'Go to the chat', onclick: () => lbToChat(it) }),
+        h('button', { class: 'btn quiet', type: 'button', text: 'Check again', title: 'Read the message again: it may be unlocked by now',
+          onclick: async e => {
+            const b = e.currentTarget, token = lb.token;
+            b.disabled = true;
+            await SCE.media.refresh(it);
+            if (!lb || lb.token !== token) return;
+            if (SCE.media.isLocked(it)) { b.disabled = false; SCE.toast('Still locked.'); } else lbShow(lb.i);
+          } })));
+  }
+  function lbLocked(it) {
+    if (it.thumb) lb.slide.append(h('img', { class: 'back', src: it.thumb, alt: '', draggable: false }));
+    lb.slide.append(lockCard(it));
+  }
+
+  // A photo: the preview at once (the grid already has it), the full picture
+  // over it as soon as it is in. A dead link is renewed once before giving up.
+  function lbPhoto(it) {
+    const M = SCE.media, token = lb.token;
+    if (M.isLocked(it)) return lbLocked(it);
+    const full = M.downloadUrl(it);
+    const low = it.thumb && it.thumb !== full ? it.thumb : '';
+    const img = h('img', { class: 'pic', alt: it.title || 'Photo', draggable: false, decoding: 'async' });
+    lb.img = img;
+    lb.slide.append(img);
+    const ready = lb.pre.get(it.key);
+    if (ready && ready.complete && ready.naturalWidth && ready.src === full) { img.src = full; return; }
+    if (low) img.src = low;
+    lbBusy(true);
+    const load = (url, mayRenew) => {
+      const big = new Image();
+      big.decoding = 'async';
+      big.onload = () => {
+        if (!lb || lb.token !== token) return;
+        img.src = url; lbBusy(false);
+        if (!it.ar && big.naturalHeight) it.ar = Math.round(big.naturalWidth / big.naturalHeight * 1000) / 1000;
+      };
+      big.onerror = async () => {
+        if (!lb || lb.token !== token) return;
+        if (mayRenew) {
+          const res = await M.refresh(it);
+          if (!lb || lb.token !== token) return;
+          if (res && res.changed && M.downloadUrl(it)) return load(M.downloadUrl(it), false);
+        }
+        lbBusy(false);
+        if (!low) img.remove();
+        lbNote(low ? 'The full-size picture did not load. This is the preview.' : 'This picture did not load.', 'Try again',
+          () => { lbNote(''); lbShow(lb.i); });
+      };
+      big.src = url;
+    };
+    load(full, true);
+  }
+
+  // A video with the browser's own controls. Streams go through hls.js where
+  // the browser cannot play them itself; a link that ran out is renewed once.
+  function lbVideo(it) {
+    const M = SCE.media, token = lb.token;
+    const v = h('video', { controls: true, playsInline: true, preload: 'metadata', poster: it.thumb || '' });
+    lb.video = v;
+    lb.slide.append(v);
+    if (!it.stream) {
+      lb.slide.append(h('div', { class: 'lb-flag' }, icon('lock'),
+        h('span', { text: `Trailer · the whole video is locked${it.cost ? ' · ' + fmt.amt(it.cost) : ''}` })));
     }
-    stage.append(
-      h('button', { class: 'nav prev', text: '‹', 'aria-label': 'Previous', disabled: i === 0, onclick: () => stepLightbox(-1) }),
-      h('button', { class: 'nav next', text: '›', 'aria-label': 'Next', disabled: i >= galItems.length - 1, onclick: () => stepLightbox(1) }));
+    let renewed = false;
+    const fail = async () => {
+      if (!lb || lb.token !== token) return;
+      if (!renewed) {
+        renewed = true;
+        const res = await M.refresh(it);
+        if (!lb || lb.token !== token) return;
+        if (res && res.changed && (it.stream || it.trailer)) return start();
+      }
+      const src = it.stream || it.trailer;
+      lbNote('This video did not load. Its link may have run out.', 'Try again', () => { lbNote(''); lbShow(lb.i); });
+      if (src) lb.note.append(h('button', { class: 'btn quiet', type: 'button', text: 'Open in a tab', onclick: () => window.open(src, '_blank', 'noopener') }));
+    };
+    const start = () => {
+      const src = it.stream || it.trailer;
+      if (lb.hls) { try { lb.hls.destroy(); } catch (e) {} lb.hls = null; }
+      const isHls = /\.m3u8(\?|$)/i.test(src), H = globalThis.Hls;
+      if (!isHls || v.canPlayType('application/vnd.apple.mpegurl')) v.src = src;
+      else if (H && H.isSupported()) {
+        const x = lb.hls = new H({ enableWorker: false });
+        x.on(H.Events.ERROR, (ev, d) => { if (d && d.fatal) { try { x.destroy(); } catch (e) {} if (lb && lb.hls === x) lb.hls = null; fail(); } });
+        x.loadSource(src);
+        x.attachMedia(v);
+      } else {
+        lbNote('This browser cannot play this stream here.', 'Open in a tab', () => window.open(src, '_blank', 'noopener'));
+        return;
+      }
+      const p = v.play();
+      if (p && p.catch) p.catch(() => {}); // no autoplay here: the play button is right there
+    };
+    v.addEventListener('error', () => { if (!lb || lb.hls) return; fail(); });
+    start();
+  }
 
-    const dl = M.downloadUrl(it) && h('button', { class: 'btn', text: 'Download', onclick: e => download(it, e.currentTarget) });
-    const paid = it.access === 'paid' || it.cost > 0;
+  // the neighbours are fetched ahead, so a step shows them at once; a handful
+  // are kept, the oldest let go
+  function lbPreload(i) {
+    const M = SCE.media, it = galItems[i];
+    if (!it || !lb || lb.pre.has(it.key)) return;
+    const url = it.type === 'photo' && !M.isLocked(it) ? M.downloadUrl(it) : it.thumb;
+    if (!url) return;
+    const im = new Image();
+    im.decoding = 'async';
+    im.src = url;
+    lb.pre.set(it.key, im);
+    while (lb.pre.size > 6) {
+      const k = lb.pre.keys().next().value;
+      lb.pre.get(k).src = '';
+      lb.pre.delete(k);
+    }
+  }
+
+  // the list under the viewer changed (older messages came in, a filter):
+  // stay on the same item, renumber, redraw the filmstrip
+  function lbSync() {
+    if (!lb || !lb.it) return;
+    let i = galItems.indexOf(lb.it);
+    if (i < 0) i = galItems.findIndex(x => x.key === lb.it.key && x.peerId === lb.it.peerId);
+    if (i >= 0) { lb.i = i; lb.it = galItems[i]; } else lb.i = Math.max(0, Math.min(lb.i, galItems.length - 1));
+    lbChrome(true);
+  }
+
+  // everything around the picture: who and when, the buttons, the details, the filmstrip
+  function lbChrome(listChanged) {
+    const M = SCE.media, it = lb.it, i = lb.i, n = galItems.length;
+    const vid = it.type === 'video', locked = M.isLocked(it), paid = M.isPaid(it);
+    const peer = String(it.peerId || M.state.peerId || ''), name = personName(peer);
+    const here = !!peer && peer === String(M.state.peerId || '');
+    const d = new Date(it.createdAt);
+    const kind = vid ? (it.stream ? 'Video' : it.trailer ? 'Video trailer' : 'Locked video') : locked ? 'Locked photo' : 'Photo';
+    lb.title.textContent = it.title || kind;
+    lb.sub.textContent = [`${Math.min(i + 1, n)} of ${n}`, it.fromMe ? `You to ${name}` : name,
+      isNaN(d) ? '' : d.toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })].filter(Boolean).join(' · ');
+    lb.prev.disabled = i <= 0;
+    lb.next.disabled = i >= n - 1;
+
+    const url = M.downloadUrl(it), info = !!ui.gallery.info;
+    const ib = (ic, label, k, fn) => h('button', { class: 'ib', type: 'button', 'aria-label': label, title: label, 'data-lb': k, onclick: fn }, icon(ic));
+    const infoBtn = ib('info', 'Details (I)', 'info', () => {
+      ui.gallery.info = !ui.gallery.info;
+      lbEl.classList.toggle('info', ui.gallery.info);
+      infoBtn.classList.toggle('on', ui.gallery.info);
+      infoBtn.setAttribute('aria-pressed', String(ui.gallery.info));
+    });
+    infoBtn.classList.toggle('on', info);
+    infoBtn.setAttribute('aria-pressed', String(info));
+    clear(lb.acts);
+    put(lb.acts, infoBtn,
+      ib('chat', here ? 'Back to the conversation' : `Open ${name}'s page`, 'chat', () => lbToChat(it)),
+      url && ib('ext', 'Open the original in a new tab', 'open', () => window.open(M.downloadUrl(it), '_blank', 'noopener')),
+      url && ib('dl', it.type === 'video' && !it.stream ? 'Download the trailer (D)' : 'Download (D)', 'download', e => download(it, e.currentTarget)));
+
     const kv = (k, v) => v ? h('div', { class: 'kv' }, h('span', { text: k }), h('span', { text: v })) : null;
-    const side = h('div', { class: 'side' },
-      kv('Type', it.type === 'photo' ? 'Photo' : it.stream ? (it.bought ? 'Video, bought' : 'Video') : it.trailer ? 'Video, trailer only' : 'Video, locked'),
+    clear(lb.side);
+    put(lb.side,
+      kv('Type', kind + (it.bought ? ', bought' : '')),
       kv('Title', it.title),
       kv('Length', dur(it.duration)),
       kv('Price', paid ? (it.cost ? `${fmt.amt(it.cost)} (${fmt.alt(it.cost)})` : 'Paid') : 'Free'),
-      kv('Sent', new Date(it.createdAt).toLocaleString([], { dateStyle: 'full', timeStyle: 'short' })),
-      kv('From', it.fromMe ? 'You' : 'Them'),
+      kv('Sent', isNaN(d) ? '' : d.toLocaleString([], { dateStyle: 'full', timeStyle: 'short' })),
+      kv('From', it.fromMe ? 'You' : name),
+      kv('To', it.fromMe ? name : 'You'),
+      kv('Sent as', it.mass ? 'A bulk message to everyone' : it.mass === false ? 'A private message' : ''),
+      kv('File', url ? M.fileName(it) : ''),
       kv('Message', it.msgId ? String(it.msgId) : ''));
-    // filmstrip of neighbours for quick jumping
-    const strip = h('div', { class: 'strip' });
-    const lo = Math.max(0, i - 12), hi = Math.min(galItems.length, i + 13);
-    for (let k = lo; k < hi; k++) {
-      const n = galItems[k];
-      strip.append(h('button', { class: k === i ? 'cur' : '', 'aria-label': `Item ${k + 1}`, onclick: () => openLightbox(k) },
-        h('img', { src: n.thumb || '', alt: '', loading: 'lazy' })));
+    lbStrip(listChanged);
+  }
+
+  // The filmstrip: the items around this one, this one in the middle. Only a
+  // stretch of the list is in it; it is redrawn when the end of it comes near.
+  function lbStrip(listChanged) {
+    const M = SCE.media, s = lb.strip, i = lb.i, n = galItems.length, R = 30;
+    const near = (i - lb.sLo < 8 && lb.sLo > 0) || (lb.sHi - i < 8 && lb.sHi < n - 1);
+    const redraw = listChanged || near || i < lb.sLo || i > lb.sHi;
+    if (redraw) {
+      lb.sLo = Math.max(0, i - R); lb.sHi = Math.min(n - 1, i + R);
+      clear(s);
+      for (let k = lb.sLo; k <= lb.sHi; k++) {
+        const x = galItems[k], locked = M.isLocked(x) && !(x.type === 'video' && x.trailer), src = x.micro || x.thumb;
+        s.append(h('button', { class: locked ? 'locked' : '', type: 'button', 'data-i': String(k),
+          'aria-label': `${k + 1} of ${n}, ${locked ? 'locked ' : ''}${x.type === 'video' ? 'video' : 'photo'}`,
+          style: x.color ? `background:${x.color}` : '', onclick: () => lbShow(k) },
+          src ? h('img', { src, alt: '', loading: 'lazy', draggable: false, onerror: e => e.currentTarget.remove() }) : null,
+          locked ? icon('lock') : x.type === 'video' ? icon('play') : null));
+      }
     }
-    stage.append(strip);
-    lbEl = h('div', { class: 'lb' + (ui.gallery.info ? ' info' : ''), role: 'dialog', 'aria-label': 'Viewer' },
-      h('div', { class: 'tools' },
-        h('h1', { text: what }),
-        h('span', { class: 'muted small', text: `${i + 1} of ${galItems.length} · ${new Date(it.createdAt).toLocaleDateString()}` }),
-        h('span', { class: 'sp' }),
-        h('button', { class: 'btn' + (ui.gallery.info ? ' on' : ''), text: 'Details', 'aria-pressed': String(!!ui.gallery.info),
-          onclick: () => { ui.gallery.info = !ui.gallery.info; lbEl.classList.toggle('info', ui.gallery.info); } }),
-        dl,
-        src && h('button', { class: 'btn', text: 'Copy link', onclick: async e => {
-          const b = e.currentTarget;
-          try { await navigator.clipboard.writeText(src); b.textContent = 'Copied'; } catch (err) { b.textContent = 'Copy failed'; }
-        } }),
-        src && h('button', { class: 'btn', text: 'Open in tab', onclick: () => window.open(src, '_blank', 'noopener') }),
-        h('button', { class: 'x', text: '✕', 'aria-label': 'Close', onclick: closeLightbox })),
-      stage, side);
-    root.append(lbEl);
-    const curStrip = strip.querySelector('.cur');
-    if (curStrip && curStrip.scrollIntoView) curStrip.scrollIntoView({ inline: 'center', block: 'nearest' });
+    const was = s.querySelector('.cur');
+    if (was) { was.classList.remove('cur'); was.removeAttribute('aria-current'); }
+    const cur = s.children[i - lb.sLo];
+    if (!cur) return;
+    cur.classList.add('cur'); cur.setAttribute('aria-current', 'true');
+    const left = cur.offsetLeft - (s.clientWidth - cur.offsetWidth) / 2;
+    if (redraw || !s.scrollTo) s.scrollLeft = left; else s.scrollTo({ left, behavior: 'smooth' });
+  }
+
+  // ----- the viewer's hands -----
+  // Pointer events cover mouse, pen and fingers alike:
+  //   a photo      pinch, wheel or double tap/click to zoom; drag to move it when zoomed
+  //   not zoomed   drag sideways for the next/previous one, pull down to close
+  //   a tap        (touch) clears the screen down to the picture; a click beside it closes
+  // A video keeps its own controls: a drag that starts on its control bar, or
+  // any drag with the mouse, is left to the player.
+  function lbGestures(stage) {
+    const pts = new Map();
+    let g = null, lastTap = null;
+    const paint = () => {
+      const im = lb.img;
+      if (!im) return;
+      im.style.transform = lb.scale === 1 ? '' : `translate(${lb.tx}px,${lb.ty}px) scale(${lb.scale})`;
+      im.classList.toggle('zoomed', lb.scale > 1);
+    };
+    // the picture's own box inside the stage at scale 1
+    const box = () => {
+      const W = stage.clientWidth, H = stage.clientHeight, im = lb.img;
+      const a = im && im.naturalWidth ? im.naturalWidth / im.naturalHeight : (lb.it && lb.it.ar) || 1;
+      let w = W, hh = W / a;
+      if (hh > H) { hh = H; w = H * a; }
+      return { W, H, w, h: hh };
+    };
+    const clamp = () => {
+      const b = box(), mx = Math.max(0, (b.w * lb.scale - b.W) / 2), my = Math.max(0, (b.h * lb.scale - b.H) / 2);
+      lb.tx = Math.min(mx, Math.max(-mx, lb.tx)); lb.ty = Math.min(my, Math.max(-my, lb.ty));
+    };
+    // zoom to s, keeping the point (cx, cy) — measured from the stage's middle — under the finger
+    const zoomTo = (s, cx, cy, ease) => {
+      const im = lb.img;
+      if (!im) return;
+      s = Math.min(6, Math.max(1, s));
+      const k = s / lb.scale;
+      lb.tx = cx - (cx - lb.tx) * k; lb.ty = cy - (cy - lb.ty) * k; lb.scale = s;
+      if (s === 1) lb.tx = lb.ty = 0;
+      clamp();
+      if (ease) { im.classList.add('ease'); setTimeout(() => im.classList.remove('ease'), 220); }
+      paint();
+    };
+    lb.zoomTo = zoomTo;
+    const mid = (x, y) => { const r = stage.getBoundingClientRect(); return [x - r.left - r.width / 2, y - r.top - r.height / 2]; };
+    const inPicture = (x, y) => {
+      if (!lb.img) return false;
+      const b = box(), [cx, cy] = mid(x, y);
+      return Math.abs(cx) <= b.w / 2 && Math.abs(cy) <= b.h / 2;
+    };
+
+    stage.addEventListener('pointerdown', e => {
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      const t = e.target;
+      if (t.closest('button,a,.lockcard,.lb-note')) return;
+      const onVideo = t.tagName === 'VIDEO';
+      if (onVideo && (e.pointerType === 'mouse' || e.clientY > t.getBoundingClientRect().bottom - 76)) return;
+      pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (!onVideo) { try { stage.setPointerCapture(e.pointerId); } catch (err) {} }
+      if (pts.size === 1) {
+        g = { x: e.clientX, y: e.clientY, t: performance.now(), tx: lb.tx, ty: lb.ty, mode: '', dx: 0, dy: 0, touch: e.pointerType !== 'mouse', onVideo };
+      } else if (pts.size === 2 && lb.img) {
+        const [a, b] = [...pts.values()];
+        lb.slide.style.transform = ''; lbEl.style.removeProperty('--fade');
+        g = { mode: 'pinch', d: Math.hypot(a.x - b.x, a.y - b.y) || 1, s: lb.scale };
+      }
+    });
+    stage.addEventListener('pointermove', e => {
+      const p = pts.get(e.pointerId);
+      if (!p || !g) return;
+      p.x = e.clientX; p.y = e.clientY;
+      if (g.mode === 'pinch') {
+        if (pts.size < 2) return;
+        const [a, b] = [...pts.values()];
+        const [cx, cy] = mid((a.x + b.x) / 2, (a.y + b.y) / 2);
+        zoomTo(g.s * Math.hypot(a.x - b.x, a.y - b.y) / g.d, cx, cy);
+        return;
+      }
+      g.dx = e.clientX - g.x; g.dy = e.clientY - g.y;
+      if (!g.mode) {
+        if (Math.hypot(g.dx, g.dy) < 8) return;
+        g.mode = lb.scale > 1 ? 'pan' : Math.abs(g.dx) > Math.abs(g.dy) ? 'nav' : g.dy > 0 && g.touch ? 'close' : 'none';
+        lb.slide.classList.remove('snap');
+      }
+      if (g.mode === 'pan') { lb.tx = g.tx + g.dx; lb.ty = g.ty + g.dy; clamp(); paint(); }
+      else if (g.mode === 'nav') {
+        const edge = (g.dx > 0 && lb.i <= 0) || (g.dx < 0 && lb.i >= galItems.length - 1); // nothing that way: it gives a little, no more
+        lb.slide.style.transform = `translateX(${edge ? g.dx / 3 : g.dx}px)`;
+      } else if (g.mode === 'close') {
+        const dy = Math.max(0, g.dy);
+        lb.slide.style.transform = `translateY(${dy}px) scale(${Math.max(.82, 1 - dy / 1600)})`;
+        lbEl.style.setProperty('--fade', String(Math.max(.3, 1 - dy / 420)));
+      }
+    });
+    const tap = (e, q) => {
+      const now = performance.now();
+      if (lb.img && lastTap && now - lastTap.t < 320 && Math.hypot(e.clientX - lastTap.x, e.clientY - lastTap.y) < 40) {
+        clearTimeout(lb.tapTimer); lastTap = null;
+        const [cx, cy] = mid(e.clientX, e.clientY);
+        zoomTo(lb.scale > 1 ? 1 : 2.5, cx, cy, true);
+        return;
+      }
+      lastTap = { t: now, x: e.clientX, y: e.clientY };
+      clearTimeout(lb.tapTimer);
+      if (q.touch) lb.tapTimer = setTimeout(() => { if (lbEl) lbEl.classList.toggle('bare'); }, 330);
+      else if (lb.scale === 1 && !e.target.closest('video,.lockcard') && !inPicture(e.clientX, e.clientY)) closeLightbox(); // a click beside the picture
+    };
+    const end = e => {
+      if (!pts.delete(e.pointerId) || !g || !lb) return;
+      if (g.mode === 'pinch') {
+        if (lb.scale < 1.06) zoomTo(1, 0, 0, true);
+        // one finger left: it goes on moving the picture
+        if (pts.size === 1) { const [a] = [...pts.values()]; g = { x: a.x, y: a.y, t: 0, tx: lb.tx, ty: lb.ty, mode: lb.scale > 1 ? 'pan' : 'none', dx: 0, dy: 0, touch: true }; }
+        else g = null;
+        return;
+      }
+      if (pts.size) return;
+      const q = g, dt = Math.max(1, performance.now() - q.t), cancelled = e.type === 'pointercancel';
+      g = null;
+      if (q.mode === 'nav') {
+        const far = Math.abs(q.dx) > Math.min(90, stage.clientWidth * .22) || (Math.abs(q.dx) > 24 && Math.abs(q.dx) / dt > .5);
+        if (!(far && !cancelled && stepLightbox(q.dx < 0 ? 1 : -1))) lbSnap();
+      } else if (q.mode === 'close') {
+        if (!cancelled && (q.dy > 110 || (q.dy > 40 && q.dy / dt > .6))) closeLightbox(); else lbSnap();
+      } else if (!q.mode && !cancelled && dt < 350 && !q.onVideo) tap(e, q);
+    };
+    stage.addEventListener('pointerup', end);
+    stage.addEventListener('pointercancel', end);
+    stage.addEventListener('dragstart', e => e.preventDefault());
+  }
+  // the wheel zooms a photo around the pointer (the page's listener passes it on)
+  function lbWheel(e) {
+    if (!lb || !lb.img || !lb.zoomTo) return;
+    const path = e.composedPath ? e.composedPath() : [];
+    if (!path.includes(lb.stage)) return;
+    const r = lb.stage.getBoundingClientRect();
+    const step = e.deltaMode === 1 ? e.deltaY * 33 : e.deltaY;
+    lb.zoomTo(lb.scale * Math.exp(-step / 320), e.clientX - r.left - r.width / 2, e.clientY - r.top - r.height / 2);
+  }
+  // ← → step, Space plays/pauses a video or goes on from a photo, Home/End,
+  // + − 0 zoom, I details, D download. True when the key was the viewer's.
+  function lbKey(e) {
+    const a = host.shadowRoot.activeElement, k = e.key;
+    const onControl = !!a && a !== lbEl && /^(BUTTON|A|INPUT|SELECT|VIDEO)$/.test(a.tagName);
+    if (k === 'ArrowLeft' || k === 'ArrowRight') { stepLightbox(k === 'ArrowLeft' ? -1 : 1); return true; }
+    if (k === ' ' || k === 'Spacebar') {
+      if (onControl) return false; // the button or the player in focus takes it
+      if (lb.video) { if (lb.video.paused) { const p = lb.video.play(); if (p && p.catch) p.catch(() => {}); } else lb.video.pause(); }
+      else stepLightbox(1);
+      return true;
+    }
+    if (k === 'Home') { lbShow(0); return true; }
+    if (k === 'End') { lbShow(galItems.length - 1); return true; }
+    if (lb.img && lb.zoomTo && (k === '+' || k === '=' || k === '-' || k === '0')) {
+      lb.zoomTo(k === '0' ? 1 : lb.scale * (k === '-' ? 1 / 1.5 : 1.5), 0, 0, true);
+      return true;
+    }
+    if (k === 'i' || k === 'I') { const b = lb.acts.querySelector('[data-lb="info"]'); if (b) b.click(); return true; }
+    if (k === 'd' || k === 'D') { const b = lb.acts.querySelector('[data-lb="download"]'); if (b && !b.disabled) b.click(); return true; }
+    return false;
   }
 
   // ---------- wiring ----------
@@ -6548,15 +8324,15 @@
     if (raf) return;
     raf = requestAnimationFrame(() => {
       raf = 0;
-      if (dirty.has('dock')) renderDock();
       // don't rebuild the panel under an input the user is typing in
-      const typing = panelEl && panelEl.contains(host.shadowRoot.activeElement) &&
-        /INPUT|SELECT/.test(host.shadowRoot.activeElement.tagName);
+      const active = host && host.shadowRoot.activeElement;
+      const typing = panelEl && active && panelEl.contains(active) && /INPUT|SELECT/.test(active.tagName) && active.type !== 'range';
       if (dirty.has('panel') && !typing) renderPanel();
       if (dirty.has('finder')) renderFinder();
       if (dirty.has('gallery')) renderGallery();
       if (dirty.has('performer')) renderPerformer();
       if (dirty.has('purge')) renderPurge();
+      if (dirty.has('place')) place();
       dirty.clear();
     });
   }
@@ -6572,7 +8348,7 @@
   SCE.ui = {
     mount, schedule,
     // the recorder panel rendered into a light-DOM container (the site's chat area)
-    renderRecInto: container => { container.textContent = ''; tabRec(container); },
+    renderRecInto: container => { recTarget = container; container.textContent = ''; tabRec(container); },
     openGallery: () => setView('gallery'),
     openPurge: () => setView('purge'),
     openVr: () => setView(ui.view === 'vr' ? null : 'vr'),
@@ -6583,16 +8359,25 @@
       ui.performer = { modelId: String(modelId), name: name || SCE.modelNames[modelId] || '' };
       setView('performer');
     },
-    toggle(tab) { if (tab) { ui.tab = tab; togglePanel(true); } else togglePanel(); },
+    // toggle()        open or close the panel where it was left
+    // toggle('rec')   open it on that tab: tokens | room | rec | giveaway | media | settings
+    // toggle('settings', 'chat')  …and on that Settings page
+    toggle(tab, page) {
+      if (tab && TABS.some(t => t[0] === tab)) { ui.tab = tab; ui.page = tab === 'settings' && PAGES.some(p => p[0] === page) ? page : null; togglePanel(true); }
+      else togglePanel();
+    },
+    close() { if (lbEl) closeLightbox(); if (ui.view) setView(null); if (ui.open) togglePanel(false); },
+    // what is on screen right now, for the header button's pressed state
+    state: () => ({ open: ui.open, tab: ui.tab, page: ui.page, view: ui.view }),
   };
-  SCE.on('spam', () => { if (ui.tab === 'room') schedule('panel'); });
-  SCE.on('counter', () => { schedule('dock'); schedule('panel'); });
+  SCE.on('spam', () => { if (ui.tab === 'room' || ui.tab === 'settings') schedule('panel'); });
+  SCE.on('counter', () => schedule('panel'));
   SCE.on('show', () => { if (ui.open && ui.tab === 'tokens') schedule('panel'); });
-  SCE.on('settings', () => { schedule('dock'); schedule('panel'); schedule('finder'); schedule('gallery'); schedule('performer'); });
+  SCE.on('settings', () => { schedule('place'); schedule('panel'); schedule('finder'); schedule('gallery'); schedule('performer'); });
   // the filter log is live while the panel is open on it
-  SCE.on('filterLog', () => { if (ui.open) schedule('panel'); });
+  SCE.on('filterLog', () => { if (ui.open && ui.tab === 'settings') schedule('panel'); });
   SCE.on('counter', () => schedule('performer'));
-  SCE.on('lottery', () => { schedule('dock'); if (ui.tab === 'giveaway') schedule('panel'); });
+  SCE.on('lottery', () => { if (ui.open) schedule('panel'); });
   SCE.on('media', () => { schedule('gallery'); if (ui.tab === 'media') schedule('panel'); });
   SCE.on('inbox', () => { if (ui.tab === 'media') schedule('panel'); if (ui.view === 'purge') schedule('purge'); });
   SCE.on('translate', () => { if (ui.tab === 'settings') schedule('panel'); });
@@ -6609,121 +8394,234 @@
 
 // ---------- src/inline.js ----------
 (() => {
-// SC Enhancer — in-page integration. Instead of floating widgets, our controls
-// are placed inside the site's own interface:
-//   header (.nav-right)            → the Enhancer button that opens the panel
-//   DM header (.messenger-chat-header) → "Media" opens the conversation gallery
-//   room chat (.model-chat-controls)   → repeated-message filter switch
-//   player (around the <video>)        → stream health pill, stats and controls
-// Everything here is plain light-DOM markup that inherits the site's font and
+// SC Enhancer — in-page integration. Nothing here floats over the page: every
+// control lives inside one of the site's own containers, in the site's own
+// look (its fonts, its greys, its pill and tab shapes), and takes no room away
+// from the site's buttons:
+//   header (.header-top .nav-right)        → one icon button that opens the panel
+//   sub-header (.header-sub), phones only  → the same button, where the top bar is full
+//   header (.nav-left), wide screens only  → "Find" beside the site's own links
+//   room bar (.view-cam-controls-wrapper__left) → ONE button: stream health,
+//       recording state, show clock; it opens the room menu (recorder, player
+//       tools, VR views, stream details, chat filter, shortcuts)
+//   room bar, second line (.view-cam-controls) → the money line, in the flow
+//   chat tab bar (.model-chat-nav)         → Income and Recorder tabs, drawn
+//       like the site's tabs (icon + label; icon only on the phone rail)
+//   model cards                            → REC / DRM tags in the site's badge row
+//   DM header, Messages heading, users tab → Media, Clean up, audience details
+// Everything is plain light-DOM markup that inherits the site's font and
 // colours, and is re-attached whenever the site re-renders the area.
 (() => {
   'use strict';
   const SCE = globalThis.SCE;
   if (window.top !== window) return;
 
+  // Colours, radii and sizes are the site's own (taken from its stylesheets):
+  // bars #303133, raised pills #414141 (radius 90px), chat #262626, menus and
+  // tooltips #2e2e2e, text #f8f8f8, quiet text rgba(255,255,255,.5), the tab
+  // underline #c22934, green #82c043, gold #feb601, badges rgba(0,0,0,.7) with
+  // a 4px radius. The light set is used when the page itself is light.
   const CSS = `
-    .sce-hoverfeed{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;z-index:2;
-      background:#000;border-radius:inherit;pointer-events:none;animation:sce-feedin .25s ease-out}
+    :root{--sce-bg:#262626;--sce-bar:#303133;--sce-raise:#414141;--sce-raise-h:#4e4e4e;--sce-menu:#2e2e2e;
+      --sce-line:rgba(255,255,255,.08);--sce-text:#f8f8f8;--sce-dim:rgba(255,255,255,.5);--sce-hover:rgba(255,255,255,.06);
+      --sce-red:#d7313c;--sce-accent:#c22934;--sce-green:#82c043;--sce-gold:#feb601;--sce-blue:#69a8e0;--sce-pink:#fa5365;
+      --sce-shadow:0 20px 30px rgba(0,0,0,.3)}
+    html.sce-light{--sce-bg:#fff;--sce-bar:#f1f1f1;--sce-raise:#e4e4e4;--sce-raise-h:#d6d6d6;--sce-menu:#fff;
+      --sce-line:rgba(0,0,0,.1);--sce-text:#101010;--sce-dim:rgba(0,0,0,.55);--sce-hover:rgba(0,0,0,.05);
+      --sce-green:#61922f;--sce-gold:#a87400;--sce-shadow:0 12px 30px rgba(0,0,0,.18)}
+
+    .sce-ico{width:16px;height:16px;flex:none;display:block;fill:currentColor}
+    .sce-dot{width:8px;height:8px;border-radius:50%;flex:none;background:#9aa1af}
+    .sce-good{background:var(--sce-green)}.sce-warn{background:var(--sce-gold)}.sce-bad{background:var(--sce-pink)}.sce-idle{background:#9aa1af}
+    @keyframes sce-blink{50%{opacity:.35}}
     @keyframes sce-feedin{from{opacity:0}to{opacity:1}}
-    .sce-btn{display:inline-flex;align-items:center;gap:6px;height:32px;padding:0 10px;margin:0 4px;border:0;
-      border-radius:16px;background:transparent;color:inherit;font:inherit;font-weight:600;cursor:pointer;
-      white-space:nowrap;align-self:center;flex:none;line-height:1}
-    .sce-btn:hover{background:rgba(128,128,128,.2)}
+
+    /* a room moving on its card, while the pointer rests on it (never on touch) */
+    .sce-hoverfeed{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;z-index:0;
+      background:#000;border-radius:inherit;pointer-events:none;animation:sce-feedin .25s ease-out}
+
+    /* header: drawn as one of the site's own icon buttons (44 x 54, 16px icon) */
+    .sce-hbtn{display:flex;align-items:center;justify-content:center;gap:6px;flex:none;position:relative;box-sizing:border-box;
+      height:54px;min-width:44px;padding:0 14px;margin:0;border:0;background:none;color:rgba(255,255,255,.8);
+      font:inherit;font-size:12px;font-weight:500;line-height:1;white-space:nowrap;cursor:pointer;-webkit-tap-highlight-color:transparent}
+    .sce-hbtn:hover{color:#fff}
+    .sce-hbtn:focus-visible,.sce-rbtn:focus-visible,.sce-find button:focus-visible{outline:2px solid currentColor;outline-offset:-3px}
+    .sce-hbtn small{font-size:12px;font-weight:500;opacity:.85}
+    .sce-hbtn small:empty{display:none}
+    .sce-hbtn.sce-over::after{content:"";position:absolute;top:14px;left:50%;margin-left:5px;width:7px;height:7px;border-radius:50%;background:var(--sce-gold)}
+    .sce-hbtn--sub{display:none;height:42px;width:44px;padding:0;color:inherit;opacity:.65}
+    .sce-hbtn--sub:hover{color:inherit;opacity:1}
+    .sce-hbtn--flow{display:flex;width:44px;height:44px;padding:0;margin-left:auto;color:inherit}
+    .sce-hbtn--flow small{display:none}
+    .sce-hbtn--sub small{display:none}
+    @media (max-width:1279px){.sce-hbtn small{display:none}}
+    @media (max-width:479px){.sce-hbtn--top{display:none}.sce-hbtn--sub{display:flex}}
+
+    /* "Find", shaped like the site's "Top Models" link beside it */
+    .sce-find{display:flex;flex:none}
+    .sce-find button{display:flex;align-items:center;gap:8px;height:54px;padding:0 18px;margin:0;border:0;background:none;
+      color:rgba(255,255,255,.8);font:inherit;font-size:14px;cursor:pointer;white-space:nowrap}
+    .sce-find button:hover{color:#fff}
+    @media (max-width:1439px){.sce-find span{display:none}}
+    @media (max-width:1023px){.sce-find{display:none}}
+
+    /* the room button: the site's grey pill (as its favourites pill), 38px */
+    .sce-rbtn{display:inline-flex;align-items:center;gap:8px;flex:none;align-self:center;position:relative;box-sizing:border-box;
+      height:38px;max-width:100%;padding:0 12px 0 11px;margin:0;border:0;border-radius:90px;background:var(--sce-raise);
+      color:var(--sce-text);font:inherit;font-size:14px;font-weight:500;line-height:1;white-space:nowrap;cursor:pointer;
+      -webkit-tap-highlight-color:transparent;transition:background-color .12s}
+    .sce-rbtn:hover,.sce-rbtn[aria-expanded="true"]{background:var(--sce-raise-h)}
+    .sce-rbtn .sce-ico{width:18px;height:18px;opacity:.9}
+    .sce-rbtn-label{opacity:.8;overflow:hidden;text-overflow:ellipsis;font-variant-numeric:tabular-nums}
+    .sce-rbtn-label:empty{display:none}
+    .sce-rbtn .sce-dot{position:absolute;left:24px;top:8px;box-shadow:0 0 0 2px var(--sce-raise)}
+    .sce-rbtn .sce-dot.sce-idle{display:none}
+    .sce-rbtn-rec{display:none;font-size:11px;font-weight:700;letter-spacing:.04em;color:var(--sce-dim)}
+    .sce-rbtn-recdot{display:none;flex:none;width:8px;height:8px;margin-right:-3px;border-radius:50%;background:var(--sce-dim)}
+    .sce-rbtn.sce-added .sce-rbtn-rec,.sce-rbtn.sce-recording .sce-rbtn-rec{display:inline}
+    .sce-rbtn.sce-added .sce-rbtn-recdot,.sce-rbtn.sce-recording .sce-rbtn-recdot{display:block}
+    .sce-rbtn.sce-recording .sce-rbtn-rec{color:var(--sce-pink)}
+    .sce-rbtn.sce-recording .sce-rbtn-recdot{background:var(--sce-pink);animation:sce-blink 1.2s infinite}
+    .sce-rbtn.sce-inshow .sce-rbtn-label{opacity:1;color:var(--sce-pink);font-weight:700}
+    .sce-rbtn.sce-low .sce-rbtn-label{color:var(--sce-gold);animation:sce-blink 1.6s infinite}
+    /* no room for the words (measured, see fitRoom): the icon and its two
+       dots say it — health top right, recording bottom right */
+    .sce-rbtn[data-compact]{width:40px;min-width:40px;padding:0;justify-content:center}
+    .sce-rbtn[data-compact] .sce-rbtn-label,.sce-rbtn[data-compact] .sce-rbtn-rec{display:none}
+    .sce-rbtn[data-compact] .sce-dot{left:auto;right:6px;top:6px}
+    .sce-rbtn[data-compact] .sce-rbtn-recdot{position:absolute;right:6px;bottom:6px;margin:0;box-shadow:0 0 0 2px var(--sce-raise)}
+    .sce-rbtn[data-compact].sce-inshow{box-shadow:inset 0 0 0 2px var(--sce-pink)}
+    .sce-rbtn[data-compact].sce-low{box-shadow:inset 0 0 0 2px var(--sce-gold)}
+    @media (max-width:1023px),(pointer:coarse){.sce-rbtn{height:40px}}
+    @media (max-width:479px){.sce-rbtn{height:40px;background:rgba(0,0,0,.5)}
+      .sce-rbtn .sce-dot,.sce-rbtn[data-compact] .sce-rbtn-recdot{box-shadow:none}}
+    @media (prefers-reduced-motion:reduce){.sce-rbtn *,.sce-strip *{animation:none!important}}
+
+    /* the money line: a second line of the room bar, in the flow, in the site's
+       small grey type. On small screens it only shows while a show is running. */
+    .sce-strip{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 16px;align-self:stretch;box-sizing:border-box;
+      min-height:0;padding:0 14px 10px;margin:-2px 0 0;border:0;background:none;color:var(--sce-dim);
+      font:inherit;font-size:12px;line-height:16px;text-align:left;cursor:pointer;-webkit-tap-highlight-color:transparent}
+    .sce-strip:hover{color:var(--sce-text)}
+    .sce-strip:empty{display:none}
+    .sce-stat{white-space:nowrap}
+    .sce-stat b{color:var(--sce-text);font-weight:600;font-variant-numeric:tabular-nums;margin-left:5px}
+    .sce-stat-room b{color:var(--sce-gold)}
+    .sce-stat-cut b{color:var(--sce-green)}
+    .sce-stat-show,.sce-stat-show b{color:var(--sce-pink)}
+    .sce-stat-away b,.sce-stat-warn b{color:var(--sce-gold)}
+    .sce-strip.sce-low .sce-stat-warn{animation:sce-blink 1.6s infinite}
+    @media (max-width:1023px){.sce-strip:not(.sce-strip--live):not(.sce-strip--menu){display:none}.sce-strip{min-height:40px;align-items:center;padding:0 12px 6px}}
+    .sce-strip.sce-strip--menu::before{content:"SC Enhancer ▾";color:var(--sce-text);font-weight:600}
+    .sce-rbtn[data-out]{display:none!important}
+
+    /* the room menu: one sheet for everything secondary. Opened by the room
+       button, closed by a tap anywhere else; on phones it is a bottom sheet. */
+    .sce-menu-back{position:fixed;inset:0;z-index:2147483000;background:transparent}
+    .sce-menu{position:fixed;z-index:2147483001;box-sizing:border-box;width:304px;max-width:calc(100vw - 16px);overflow:auto;
+      overscroll-behavior:contain;padding:6px;border-radius:12px;background:var(--sce-menu);color:var(--sce-text);
+      box-shadow:var(--sce-shadow),0 0 0 1px var(--sce-line);font:inherit;font-size:13px;line-height:1.35;text-align:left;
+      scrollbar-width:thin;outline:0}
+    .sce-menu *{box-sizing:border-box}
+    .sce-menu button{font:inherit;color:inherit;cursor:pointer;-webkit-tap-highlight-color:transparent}
+    .sce-menu button:focus-visible{outline:2px solid var(--sce-blue);outline-offset:-2px}
+    .sce-menu-head{display:flex;align-items:center;gap:8px;padding:4px 4px 4px 10px;min-height:40px}
+    .sce-menu-head b{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:14px;font-weight:600}
+    .sce-menu-x{width:40px;height:40px;flex:none;border:0;border-radius:50%;background:none;font-size:20px;line-height:1;opacity:.6}
+    .sce-menu-x:hover{background:var(--sce-hover);opacity:1}
+    .sce-mh{padding:12px 10px 4px;font-size:11px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;color:var(--sce-dim)}
+    .sce-mi{display:flex;align-items:center;gap:10px;width:100%;min-height:40px;padding:6px 10px;border:0;border-radius:8px;
+      background:none;text-align:left}
+    .sce-mi:hover{background:var(--sce-hover)}
+    .sce-mi-t{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px}
+    .sce-mi-t>span{overflow:hidden;text-overflow:ellipsis}
+    .sce-mi small{color:var(--sce-dim);font-size:11.5px;line-height:1.3}
+    .sce-mi-v{flex:none;color:var(--sce-dim);font-variant-numeric:tabular-nums}
+    .sce-mi.sce-danger .sce-mi-t>span{color:var(--sce-pink)}
+    .sce-sw{flex:none;width:38px;height:22px;padding:3px;border-radius:20px;background:#1c1d1e;transition:background-color .2s}
+    .sce-sw::after{content:"";display:block;width:16px;height:16px;border-radius:50%;background:#717171;transition:transform .2s,background-color .2s}
+    html.sce-light .sce-sw{background:#c9c9c9}html.sce-light .sce-sw::after{background:#fff}
+    .sce-mi[aria-checked="true"] .sce-sw{background:#97c02e}
+    .sce-mi[aria-checked="true"] .sce-sw::after{transform:translateX(16px);background:#2f2f2f}
+    .sce-seg{display:flex;flex-wrap:wrap;gap:6px;padding:4px 10px 8px}
+    .sce-seg button{flex:1 1 auto;min-height:36px;padding:0 12px;border:0;border-radius:8px;background:var(--sce-raise);
+      font-size:13px;font-weight:500;white-space:nowrap}
+    .sce-seg button:hover{background:var(--sce-raise-h)}
+    .sce-seg button[aria-pressed="true"]{background:var(--sce-text);color:var(--sce-menu)}
+    .sce-kv{margin:2px 10px 8px;padding:8px 10px;border-radius:8px;background:var(--sce-hover);font-size:12px;font-variant-numeric:tabular-nums}
+    .sce-kv div{display:flex;justify-content:space-between;gap:16px;padding:1px 0}
+    .sce-kv span:first-child{color:var(--sce-dim)}
+    .sce-adjust{margin:0 10px 8px;padding:8px 10px;border-radius:8px;background:var(--sce-hover)}
+    .sce-adjust label{display:flex;align-items:center;justify-content:space-between;gap:10px;min-height:32px;font-size:12px}
+    .sce-adjust input{flex:1;max-width:160px;min-width:0;accent-color:var(--sce-green)}
+    .sce-adjust button{min-height:32px;padding:0 12px;margin-top:4px;border:0;border-radius:8px;background:var(--sce-raise)}
+    .sce-showbox{margin:2px 4px 6px;padding:10px 12px;border-radius:8px;background:var(--sce-hover);border-left:3px solid var(--sce-pink);
+      font-variant-numeric:tabular-nums}
+    .sce-showbox.sce-low{border-left-color:var(--sce-gold)}
+    .sce-priv-head{font-size:11px;letter-spacing:.04em;text-transform:uppercase;color:var(--sce-pink);font-weight:700}
+    .sce-priv-time{font-size:26px;font-weight:700;line-height:1.1;margin:2px 0 6px}
+    .sce-priv-row{display:flex;justify-content:space-between;gap:14px;padding:1px 0;font-size:12.5px}
+    .sce-priv-row span{color:var(--sce-dim)}
+    .sce-priv-row b{font-weight:600}
+    .sce-priv-cost b{color:var(--sce-pink)}.sce-priv-her b{color:var(--sce-green)}.sce-priv-warn b{color:var(--sce-gold)}
+    .sce-menu-note{margin:2px 10px 6px;padding:8px 10px;border-radius:8px;background:rgba(215,49,60,.18);font-size:12px}
+    @media (max-width:479px){
+      .sce-menu{left:8px!important;right:8px!important;top:auto!important;bottom:calc(8px + env(safe-area-inset-bottom,0px))!important;
+        width:auto;max-width:none;max-height:min(76vh,calc(100vh - 70px))!important;border-radius:16px;padding:8px}
+      .sce-menu-back{background:rgba(0,0,0,.5)}
+      .sce-mi{min-height:44px}.sce-seg button{min-height:40px}.sce-adjust label{min-height:40px}.sce-adjust button{min-height:40px}}
+    @media (pointer:coarse){.sce-mi{min-height:44px}.sce-seg button{min-height:40px}}
+
+    /* our two tabs in the chat's tab bar: the site's own tab classes do the
+       layout (48px row on wide screens, a 52px icon rail on phones) */
+    .sce-tab{flex:0 0 auto;min-width:0;-webkit-tap-highlight-color:transparent}
+    .sce-tab .sce-ico{width:18px;height:18px;margin-right:8px}
+    .sce-tab .model-chat-nav-item-label{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    .sce-tab .sce-tab-count{margin-left:6px;font-size:12px;font-variant-numeric:tabular-nums;white-space:nowrap}
+    .sce-tab .sce-tab-count:empty{display:none}
+    .sce-tab.sce-on{color:var(--sce-text)!important;box-shadow:inset 0 -2px var(--sce-accent)}
+    .sce-tab.sce-rec-live{color:var(--sce-pink)!important}
+    .sce-tab.sce-rec-live .sce-ico{animation:sce-blink 1.4s ease-in-out infinite}
+    [data-sce-tabs] .sce-tab{padding:0 12px!important;margin-left:4px!important}
+    [data-sce-tabs] .sce-tab .model-chat-nav-item-label{display:none}
+    [data-sce-tabs] .sce-tab .sce-ico{margin-right:0}
+    [data-sce-tabs="tighter"] .sce-tab .sce-tab-count,[data-sce-tabs="one"] .sce-tab .sce-tab-count{display:none}
+    [data-sce-tabs="one"] .sce-rec-tab,[data-sce-tabs="none"] .sce-tab:not(.sce-menu-tab){display:none!important}
+    [data-sce-rail="one"] .sce-rec-tab,[data-sce-rail="none"] .sce-tab:not(.sce-menu-tab),[data-sce-rail="gone"] .sce-tab{display:none!important}
+    @media (max-width:1023px){
+      .sce-tab .sce-ico{width:20px;height:20px;margin:0}
+      .sce-tab .sce-tab-count{margin:5px 0 0;font-size:10px;line-height:10px;max-width:48px;overflow:hidden}
+      .sce-tab.sce-on{box-shadow:inset 2px 0 var(--sce-accent)}}
+    @media (prefers-reduced-motion:reduce){.sce-tab.sce-rec-live .sce-ico{animation:none}}
+
+    /* small quiet buttons inside the site's own headings (Media, Clean up) */
+    .sce-btn{display:inline-flex;align-items:center;gap:6px;flex:none;align-self:center;box-sizing:border-box;height:32px;padding:0 12px;
+      margin:0 4px;border:0;border-radius:90px;background:var(--sce-raise);color:inherit;font:inherit;font-size:13px;font-weight:500;
+      line-height:1;white-space:nowrap;cursor:pointer;-webkit-tap-highlight-color:transparent}
+    .sce-btn:hover{background:var(--sce-raise-h)}
     .sce-btn:focus-visible{outline:2px solid currentColor;outline-offset:1px}
-    .sce-btn svg{width:16px;height:16px;fill:currentColor;flex:none}
-    .sce-btn small{font-size:.85em;font-weight:500;opacity:.7}
-    .sce-btn.sce-over{color:#ff7070}
-    .sce-btn.sce-sm{height:26px;padding:0 8px;font-size:12px;border-radius:13px}
-    .model-chat-nav-item-wrapper .sce-media{height:22px;padding:0 7px;margin:0 0 0 6px;font-size:11px;background:rgba(128,128,128,.22)}
-    .model-chat-nav-item-wrapper .sce-media:hover{background:rgba(128,128,128,.4)}
-    .sce-btn .sce-led{width:7px;height:7px;border-radius:50%;background:#9aa1af}
-    .sce-btn.sce-on .sce-led{background:#5fd08a}
-    .sce-stats{height:36px;padding:0 6px;gap:14px;border-radius:18px;border:1px solid rgba(128,128,128,.25)}
-    .sce-stat{display:inline-flex;flex-direction:column;align-items:flex-start;line-height:1.1;padding:0 6px}
-    .sce-stat b{font-weight:700;font-size:13px}
-    .sce-stat small{font-size:10px;opacity:.65;text-transform:uppercase;letter-spacing:.04em}
-    .sce-stat-room b{color:#f2b63c}
-    .sce-stat-cut b{color:#5fd08a}
-    .sce-stat-show b{color:#ff6b7a;font-variant-numeric:tabular-nums}
-    .sce-stats.sce-live-show{border-color:rgba(224,38,60,.6);box-shadow:0 0 0 1px rgba(224,38,60,.25)}
-    .sce-priv{position:absolute;left:12px;top:12px;z-index:30;min-width:184px;padding:10px 12px;border-radius:12px;
-      background:rgba(10,10,12,.82);backdrop-filter:blur(6px);border:1px solid rgba(224,38,60,.5);color:#f2f2f2;
-      font:13px/1.35 system-ui,sans-serif;font-variant-numeric:tabular-nums;pointer-events:none;box-shadow:0 8px 26px rgba(0,0,0,.45)}
-    .sce-priv-head{font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:#ff8f9a;font-weight:700}
-    .sce-priv-time{font-size:30px;font-weight:800;line-height:1.05;margin:2px 0 6px}
-    .sce-priv-row{display:flex;justify-content:space-between;gap:14px;padding:1px 0}
-    .sce-priv-row span{opacity:.66}
-    .sce-priv-row b{font-weight:700}
-    .sce-priv-cost b{color:#ff6b7a}
-    .sce-priv-her b{color:#5fd08a}
-    .sce-priv-warn b{color:#f2b63c}
-    .sce-priv-low{border-color:#f2b63c;animation:sce-blink 1.6s infinite}
-    @media (prefers-reduced-motion:reduce){.sce-priv-low{animation:none}}
+    .sce-btn small{font-size:12px;font-weight:500;opacity:.7}
+    @media (max-width:1023px),(pointer:coarse){.sce-btn{height:40px;padding:0 14px}}
+
     .sce-tr{display:block;margin-top:2px;opacity:.82;font-style:italic;font-size:.95em}
     .sce-tr::before{content:"↳ ";opacity:.6;font-style:normal}
-    .sce-stat-away b{color:#f2b63c;font-variant-numeric:tabular-nums}
-    .sce-stats.sce-away-show{border-color:rgba(242,182,60,.5)}
-    .sce-rec{border:1px solid rgba(128,128,128,.35);height:36px;border-radius:18px;padding:0 12px}
-    .sce-rec.sce-on{border-color:#e0263c;color:#fff}
-    .sce-rec.sce-on .sce-led{background:#e0263c;box-shadow:0 0 0 3px rgba(224,38,60,.25);animation:sce-blink 1.2s infinite}
-    .sce-rec.sce-over{color:inherit}
-    .sce-rec.sce-over .sce-led{background:#f2b63c}
-    .sce-rec.sce-on{animation:sce-rec-glow 1.2s infinite}
-    @keyframes sce-rec-glow{0%,100%{box-shadow:0 0 0 0 rgba(224,38,60,.0)}50%{box-shadow:0 0 0 4px rgba(224,38,60,.35)}}
-    @keyframes sce-blink{50%{opacity:.35}}
-    .sce-rec-menu{position:absolute;left:0;top:calc(100% + 6px);z-index:40;min-width:250px;padding:6px;border-radius:12px;
-      background:#1c1c1e;border:1px solid rgba(255,255,255,.1);box-shadow:0 12px 40px rgba(0,0,0,.6);
-      font:13px/1.3 system-ui,-apple-system,"Segoe UI",sans-serif;color:#f2f2f2;display:flex;flex-direction:column;gap:2px}
-    .sce-rec-title{padding:6px 10px 8px;font-size:11px;color:#9a9a9f;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-    .sce-rec-item{display:flex;flex-direction:column;align-items:flex-start;gap:1px;width:100%;padding:8px 10px;border:0;border-radius:8px;
-      background:transparent;color:inherit;font:inherit;text-align:left;cursor:pointer}
-    .sce-rec-item:hover{background:rgba(255,255,255,.08)}
-    .sce-rec-item small{font-size:11px;color:#9a9a9f}
-    .sce-rec-item.sce-rec-rm{color:#ff8a8a}
-    @media (prefers-reduced-motion:reduce){.sce-rec.sce-on{animation:none}}
-    @media (prefers-reduced-motion:reduce){.sce-rec.sce-on .sce-led{animation:none}}
 
-    .sce-hud{position:absolute;top:8px;left:8px;z-index:30;display:flex;flex-direction:column;gap:6px;
-      align-items:flex-start;font:12px/1.35 system-ui,-apple-system,"Segoe UI",sans-serif;color:#fff;
-      font-variant-numeric:tabular-nums;pointer-events:none;text-align:left}
-    .sce-hud>*{pointer-events:auto}
-    .sce-hud.sce-drm .sce-pill{box-shadow:inset 0 0 0 1px rgba(122,165,255,.75)}
-    .sce-hud button{font:inherit;color:#fff;cursor:pointer;border:0}
-    .sce-pill{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:12px;
-      background:rgba(0,0,0,.62);opacity:.5;transition:opacity .15s}
-    .sce-hud:hover .sce-pill,.sce-hud.sce-open .sce-pill,.sce-hud.sce-alert .sce-pill{opacity:1}
-    .sce-dot{width:8px;height:8px;border-radius:50%;flex:none}
-    .sce-good{background:#5fd08a}.sce-warn{background:#f2b63c}.sce-bad{background:#ff6b6b}.sce-idle{background:#9aa1af}
-    .sce-tools{display:none;gap:4px;flex-wrap:wrap;max-width:340px}
-    .sce-hud:hover .sce-tools,.sce-hud.sce-open .sce-tools{display:flex}
-    .sce-tools button{padding:4px 9px;border-radius:10px;background:rgba(0,0,0,.62)}
-    .sce-tools button:hover,.sce-pill:hover{background:rgba(0,0,0,.85)}
-    .sce-hud button:focus-visible{outline:2px solid #fff;outline-offset:1px}
-    .sce-stats,.sce-adjust{display:none;background:rgba(0,0,0,.74);border-radius:10px;padding:8px 10px;min-width:220px}
-    .sce-hud.sce-open .sce-stats{display:block}
-    .sce-hud.sce-adjusting .sce-adjust{display:block}
-    .sce-stats div{display:flex;justify-content:space-between;gap:18px}
-    .sce-stats span:first-child{opacity:.7}
-    .sce-adjust label{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:2px 0}
-    .sce-adjust input{width:120px}
-    @media (prefers-reduced-motion:reduce){.sce-pill{transition:none}}
-
-    .sce-aud{margin:14px 16px 20px;padding-top:12px;border-top:1px solid rgba(128,128,128,.25);font-size:13px;line-height:1.4}
-    .sce-aud-title{font-weight:700;font-size:15px;margin-bottom:8px}
-    .sce-aud-counts{display:flex;flex-wrap:wrap;gap:6px 14px;margin-bottom:10px;opacity:.85}
-    .sce-aud-count b{font-weight:700}
+    .sce-aud{margin:14px 16px 20px;padding-top:12px;border-top:1px solid var(--sce-line);font-size:13px;line-height:1.4}
+    .sce-aud-title{font-weight:600;font-size:14px;margin-bottom:8px}
+    .sce-aud-counts{display:flex;flex-wrap:wrap;gap:6px 14px;margin-bottom:10px;color:var(--sce-dim)}
+    .sce-aud-count b{font-weight:600;color:var(--sce-text)}
     .sce-aud-row{display:flex;align-items:center;gap:8px;padding:5px 0;min-height:28px}
-    .sce-aud-lvl{flex:none;min-width:26px;height:22px;padding:0 5px;border-radius:7px;background:#5b6270;color:#fff;
+    .sce-aud-lvl{flex:none;min-width:26px;height:20px;padding:0 5px;border-radius:4px;background:#5b5b5b;color:#fff;
       font-size:11px;font-weight:700;display:inline-flex;align-items:center;justify-content:center}
     .sce-league-diamond{background:#8a4cff}.sce-league-platinum{background:#3aa0d8}.sce-league-gold{background:#d49a1a}
     .sce-league-silver{background:#8e95a3}.sce-league-bronze{background:#a9663a}
     .sce-aud-name{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
     .sce-aud-tags{display:flex;flex-wrap:wrap;gap:4px;margin-left:auto;justify-content:flex-end}
-    .sce-aud-tag{padding:1px 7px;border-radius:9px;font-size:11px;font-weight:600;background:rgba(128,128,128,.22)}
-    .sce-aud-tag.u{background:rgba(242,182,60,.25)}.sce-aud-tag.g{background:rgba(95,208,138,.25)}
-    .sce-aud-tag.f{background:rgba(226,85,125,.3)}.sce-aud-tag.k{background:rgba(58,160,216,.3)}.sce-aud-tag.t{background:rgba(242,182,60,.35)}
-    .sce-aud-note{margin-top:10px;opacity:.6;font-size:12px}
+    .sce-aud-tag{padding:2px 7px;border-radius:4px;font-size:11px;font-weight:600;background:var(--sce-hover)}
+    .sce-aud-tag.u{background:rgba(254,182,1,.22)}.sce-aud-tag.g{background:rgba(130,192,67,.22)}
+    .sce-aud-tag.f{background:rgba(250,83,101,.26)}.sce-aud-tag.k{background:rgba(105,168,224,.26)}.sce-aud-tag.t{background:rgba(254,182,1,.3)}
+    .sce-aud-note{margin-top:10px;color:var(--sce-dim);font-size:12px}
+    @media (max-width:479px){.sce-aud{margin:12px 10px 16px}.sce-aud-row{flex-wrap:wrap}}
 
     [data-sce-usd]~.tokens-abbreviation,[data-sce-usd]~.player-tokens-button__tokens-abbreviation{display:none!important}
 
@@ -6733,7 +8631,56 @@
     html.sce-blur.sce-peek [style*="background-image"]:hover{filter:none!important}
   `;
 
-  const ICON = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 4h6.2a2 2 0 0 0 3.6 0H14V3h-2.2a2 2 0 0 0-3.6 0H2v1Zm0 4.5h2.2a2 2 0 0 0 3.6 0H14v-1H7.8a2 2 0 0 0-3.6 0H2v1ZM2 13h6.2a2 2 0 0 0 3.6 0H14v-1h-2.2a2 2 0 0 0-3.6 0H2v1Z"/></svg>';
+  // Laid over the income / recorder views that performer.js styles (appended
+  // after its rules): the site's surfaces and radii, and room for the tab bar
+  // whichever way it runs — a row on top on wide screens, a rail at the left
+  // on phones.
+  const CSS_AFTER = `
+    .sce-income{--surface:var(--sce-hover);--raise:var(--sce-raise);--line:var(--sce-line);--dim:var(--sce-dim);
+      --accent:var(--sce-accent);--good:var(--sce-green);--warn:var(--sce-gold);--bad:var(--sce-pink);--text:var(--sce-text);
+      top:var(--sce-nav-t,48px);left:var(--sce-nav-l,0px);z-index:2;font-family:inherit;border-radius:0 0 12px 12px}
+    .sce-income .card,.sce-income .stat{border-radius:8px}
+    .sce-income .share,.sce-income .field,.sce-income .btn{border-radius:8px}
+    .sce-income .btn{border-radius:90px;border-color:transparent}
+    .sce-income .btn.primary{background:var(--sce-green);border-color:var(--sce-green);color:#fff}
+    .sce-income .pill{border-radius:4px}
+    .sce-tab.sce-on .model-chat-nav-item-label{font-weight:400}
+
+    /* tags on the site's model cards: one more badge in its own badge row
+       (20px, 4px corners, on the site's rgba(0,0,0,.7)) */
+    .sce-badge,.sce-badge.sce-rec-badge,.sce-badge.sce-drm-badge{position:static;display:inline-flex;align-items:center;justify-content:center;
+      gap:3px;flex-shrink:0;box-sizing:border-box;height:20px;padding:0 5px;margin:0 0 0 4px;border:0;border-radius:4px;
+      background:rgba(0,0,0,.7);color:#f8f8f8;font:inherit;font-size:10px;font-weight:700;letter-spacing:.3px;line-height:1;
+      white-space:nowrap;pointer-events:none;animation:none;box-shadow:none;z-index:auto}
+    .sce-badge:first-child{margin-left:0}
+    .sce-badge svg{width:10px;height:10px;fill:currentColor}
+    .sce-badge.sce-drm-badge{width:20px;padding:0}
+    .sce-rec-badge::before{content:"";width:6px;height:6px;border-radius:50%;background:#9aa1af}
+    .sce-badge.sce-rec-badge.on{background:var(--sce-red)}
+    .sce-rec-badge.on::before{background:#fff;animation:sce-blink 1.4s ease-in-out infinite}
+    .sce-badge.sce-badge--float{position:absolute;left:4px;top:4px;z-index:1;margin:0}
+    .sce-badge.sce-badge--float.sce-drm-badge{left:auto;right:4px}
+    :where([data-sce-host]){position:relative}
+    @media (prefers-reduced-motion:reduce){.sce-rec-badge.on::before{animation:none}}
+    @media (max-width:1023px),(pointer:coarse){
+      .sce-income .btn,.sce-income .field{min-height:40px}
+      .sce-income .x{width:40px;height:40px}}
+    @media (max-width:479px){
+      .sce-income .perf{padding:10px}
+      .sce-income .stats{grid-template-columns:1fr 1fr}
+      .sce-income th,.sce-income td{padding:5px 4px}}
+  `;
+
+  const svg = (d, box) => `<svg class="sce-ico" viewBox="0 0 ${box || 16} ${box || 16}" aria-hidden="true"><path d="${d}"/></svg>`;
+  // three sliders: the extension's own mark
+  const ICON = svg('M2 4h6.2a2 2 0 0 0 3.6 0H14V3h-2.2a2 2 0 0 0-3.6 0H2v1Zm0 4.5h2.2a2 2 0 0 0 3.6 0H14v-1H7.8a2 2 0 0 0-3.6 0H2v1ZM2 13h6.2a2 2 0 0 0 3.6 0H14v-1h-2.2a2 2 0 0 0-3.6 0H2v1Z');
+  const ICON_FIND = svg('M6.5 1a5.5 5.5 0 0 1 4.38 8.82l3.65 3.65-1.06 1.06-3.65-3.65A5.5 5.5 0 1 1 6.5 1Zm0 1.5a4 4 0 1 0 0 8 4 4 0 0 0 0-8Z');
+  // a coin with a dollar sign
+  const ICON_INCOME = svg('M10 1.5a8.5 8.5 0 1 1 0 17 8.5 8.5 0 0 1 0-17Zm0 1.6a6.9 6.9 0 1 0 0 13.8 6.9 6.9 0 0 0 0-13.8Zm.7 1.9v1.1c1.2.2 2.1.9 2.4 2l-1.5.5c-.2-.7-.8-1.1-1.6-1.1-.9 0-1.5.4-1.5 1 0 .6.5.9 1.8 1.2 1.9.4 3 1.1 3 2.700 0 1.3-1 2.300-2.600 2.500V15H9.300v-1.100c-1.400-.200-2.400-1-2.700-2.300l1.500-.5c.2.900.9 1.400 1.900 1.400 1 0 1.600-.4 1.600-1.100 0-.6-.5-.9-1.900-1.200-1.800-.4-2.800-1.100-2.800-2.600 0-1.300 1-2.200 2.400-2.400V5h1.400Z', 20);
+  // a record dot in a ring
+  const ICON_REC = svg('M10 1.5a8.5 8.5 0 1 1 0 17 8.5 8.5 0 0 1 0-17Zm0 1.6a6.9 6.9 0 1 0 0 13.8 6.9 6.9 0 0 0 0-13.8Zm0 3.200a3.700 3.700 0 1 1 0 7.400 3.700 3.700 0 0 1 0-7.400Z', 20);
+  const ICON_MEDIA = svg('M2.500 2h11A1.500 1.500 0 0 1 15 3.500v9a1.500 1.500 0 0 1-1.500 1.500h-11A1.500 1.500 0 0 1 1 12.500v-9A1.500 1.500 0 0 1 2.500 2Zm0 1.300a.2.2 0 0 0-.2.2v7.100l2.900-2.900a1 1 0 0 1 1.400 0l2.200 2.200 1.100-1.100a1 1 0 0 1 1.400 0l2.400 2.400V3.500a.2.2 0 0 0-.2-.2h-11Zm8 1.700a1.300 1.300 0 1 1 0 2.600 1.300 1.300 0 0 1 0-2.600Z');
+  const ICON_LOCK = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1a3.500 3.500 0 0 1 3.500 3.500V6h.5a1.500 1.500 0 0 1 1.500 1.500v6A1.500 1.500 0 0 1 12 15H4a1.500 1.500 0 0 1-1.500-1.500v-6A1.500 1.500 0 0 1 4 6h.5V4.500A3.500 3.500 0 0 1 8 1Zm0 1.500a2 2 0 0 0-2 2V6h4V4.500a2 2 0 0 0-2-2Z"/></svg>';
 
   function el(tag, cls, text) {
     const e = document.createElement(tag);
@@ -6748,50 +8695,112 @@
     b.addEventListener('click', e => { e.preventDefault(); e.stopPropagation(); onClick(e); });
     return b;
   }
+  const setText = (node, text) => { if (node && node.textContent !== text) node.textContent = text; };
+  const visible = n => !!(n && n.isConnected && n.getClientRects().length);
+  // a pointer that can rest on things: hover previews are for those only
+  const canHover = () => { try { return matchMedia('(hover:hover) and (pointer:fine)').matches; } catch (e) { return true; } };
 
   const I = (SCE.inline = { anchored: false });
 
-  // ---------- header button ----------
-  let headerBtn, headerSpent;
-  function ensureHeader() {
-    if (headerBtn && headerBtn.isConnected && headerBtn.parentElement && headerBtn.parentElement.isConnected) return true;
-    const nav = document.querySelector('.header-top .nav-right, .header-top-without-adult__nav-right, .nav-right');
-    if (!nav) return false;
-    headerBtn = button('sce-btn sce-header', '', () => SCE.ui.toggle(), 'SC Enhancer (Alt+S)');
-    headerBtn.innerHTML = ICON; // static markup defined above
-    headerBtn.append(el('span', '', 'Enhancer'));
-    headerSpent = el('small');
-    headerBtn.append(headerSpent);
-    headerBtn.setAttribute('aria-label', 'Open SC Enhancer');
-    nav.prepend(headerBtn);
-    paintHeader();
-    return true;
+  // ---------- the page's own theme ----------
+  // The token set above is the site's dark one. When the page behind is light,
+  // the light set is switched in, so our surfaces follow whichever it is.
+  function probeTheme() {
+    let light = false;
+    try {
+      const probe = document.querySelector('.model-chat, .header-sub, #body, main') || document.body;
+      let c = '';
+      for (let n = probe; n && !c; n = n.parentElement) {
+        const bg = getComputedStyle(n).backgroundColor;
+        if (bg && bg !== 'transparent' && !/rgba\(\d+, \d+, \d+, 0\)/.test(bg)) c = bg;
+      }
+      const m = /(\d+),\s*(\d+),\s*(\d+)/.exec(c || '');
+      if (m) light = (0.299 * m[1] + 0.587 * m[2] + 0.114 * m[3]) > 150;
+    } catch (e) {}
+    document.documentElement.classList.toggle('sce-light', light);
   }
+
+  // ---------- header button ----------
+  // One icon button, shaped like the site's own header icons. The top bar has
+  // no room left on a phone, so there the same button sits in the bar under it
+  // (which scrolls sideways and gives up the width without losing anything).
+  let headerBtn, headerSpent, subBtn;
+  function makeHeaderBtn(cls) {
+    const b = button('sce-hbtn ' + cls, '', () => SCE.ui.toggle(), 'SC Enhancer (Alt+S)');
+    b.innerHTML = ICON; // static markup defined above
+    b.setAttribute('aria-label', 'Open SC Enhancer');
+    return b;
+  }
+  function ensureHeader() {
+    if (!headerBtn || !headerBtn.isConnected) {
+      const nav = document.querySelector('.header-top .nav-right, .header-top-without-adult__nav-right');
+      if (nav) {
+        headerBtn = makeHeaderBtn('sce-hbtn--top');
+        headerSpent = el('small');
+        headerBtn.append(headerSpent);
+        nav.prepend(headerBtn);
+      }
+    }
+    if (!subBtn || !subBtn.isConnected) {
+      // inside the bar's own row, just before its right-hand group
+      const bar = document.querySelector('.header-sub .container') || document.querySelector('.header-sub');
+      const right = bar && bar.querySelector(':scope > .nav-right');
+      if (bar) {
+        subBtn = makeHeaderBtn('sce-hbtn--sub');
+        if (right) right.before(subBtn); else bar.append(subBtn);
+      }
+    }
+    // The panel has no button of its own any more: this is the only way in by
+    // touch. Should neither of the site's bars take ours (a layout we have not
+    // seen), one goes at the end of whatever header the page has — in its flow,
+    // never floating — and leaves again once a proper place turns up.
+    const placed = visible(headerBtn) || visible(subBtn);
+    if (placed) { if (flowBtn) { flowBtn.remove(); flowBtn = null; } }
+    else if (document.body && (!flowBtn || !flowBtn.isConnected)) {
+      const host = [...document.querySelectorAll('header, .header, .header-top, [class*="Header"]')]
+        .find(h => !isOurs(h) && h.getClientRects().length && h.getBoundingClientRect().width > 200);
+      flowBtn = makeHeaderBtn('sce-hbtn--flow');
+      if (host) host.append(flowBtn); else document.body.prepend(flowBtn);
+    }
+    paintHeader();
+    return placed || visible(flowBtn);
+  }
+  let flowBtn;
   function paintHeader() {
-    if (!headerBtn) return;
     const c = SCE.counter;
     const spent = c.spentTips + c.spentOther;
-    headerSpent.textContent = spent > 0 ? `−${SCE.fmt.amt(spent)}` : '';
-    headerBtn.classList.toggle('sce-over', !!SCE.overBudget && SCE.overBudget());
+    const over = !!SCE.overBudget && SCE.overBudget();
+    if (headerSpent) setText(headerSpent, spent > 0 ? `−${SCE.fmt.amt(spent)}` : '');
+    for (const b of [headerBtn, subBtn, flowBtn]) {
+      if (!b) continue;
+      b.classList.toggle('sce-over', over);
+      const title = 'SC Enhancer (Alt+S)' + (spent > 0 ? ` · spent ${SCE.fmt.amt(spent)}` : '') + (over ? ' · over your budget' : '');
+      if (b.title !== title) b.title = title;
+    }
   }
 
   // ---------- header nav: Find models ----------
-  // Sits with the site's own left-hand links (live counter, Top Model).
+  // Sits with the site's own left-hand links (live counter, Top Models), and
+  // leaves with them when the bar gets narrow; the room menu has it as well.
   let findBtn;
+  const openFind = e => (e && (e.shiftKey || e.ctrlKey || e.metaKey)) ? SCE.openFinderTab() : SCE.ui.openFinder();
   function ensureFind() {
     if (findBtn && findBtn.isConnected && findBtn.parentElement && findBtn.parentElement.isConnected) return;
     const nav = document.querySelector('.header-top .nav-left, .header-top-without-adult__nav-left');
     if (!nav) return;
-    findBtn = button('sce-btn sce-find', '', e => (e.shiftKey || e.ctrlKey || e.metaKey) ? SCE.openFinderTab() : SCE.ui.openFinder(),
-      'Find models: new only, country + age together, live previews. Ctrl+click opens it in its own tab.');
-    findBtn.innerHTML = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6.5 1a5.5 5.5 0 0 1 4.38 8.82l3.65 3.65-1.06 1.06-3.65-3.65A5.5 5.5 0 1 1 6.5 1Zm0 1.5a4 4 0 1 0 0 8 4 4 0 0 0 0-8Z"/></svg>';
-    findBtn.append(el('span', '', 'Find'));
+    findBtn = el('div', 'sce-find');
+    const b = button('', '', openFind, 'Find models: new only, country + age together, live previews. Ctrl+click opens it in its own tab.');
+    b.innerHTML = ICON_FIND;
+    b.append(el('span', '', 'Find'));
+    b.setAttribute('aria-label', 'Find models');
+    findBtn.append(b);
     nav.append(findBtn);
   }
 
   // ---------- a peek at a room from its card ----------
   // Every card the site draws carries the address of the live stream behind it,
   // so resting on one can show it moving. One player, moved from card to card.
+  // Only for a pointer that can hover: a finger never starts one.
   let peekVideo, peekHls, peekCard, peekTimer = 0, peekName = '';
   function peekStop() {
     clearTimeout(peekTimer); peekTimer = 0;
@@ -6818,12 +8827,14 @@
     if (!src || !SCE.mouflon || !a.isConnected) return;
     // her stream is DRM: our player has no licence, so the peek could not play
     if (SCE.drmSeen && SCE.drmSeen.has(String(name).toLowerCase())) return;
-    const box = a.querySelector('img') ? a : a;
-    if (getComputedStyle(box).position === 'static') box.style.position = 'relative';
+    const box = a;
+    box.dataset.sceHost = 'peek'; // positioned by a zero-weight rule: the site's own positioning always wins
     peekVideo = el('video');
     peekVideo.className = 'sce-hoverfeed';
     peekVideo.muted = true; peekVideo.autoplay = true; peekVideo.playsInline = true;
     peekVideo.setAttribute('playsinline', '');
+    // inside the card's link, so the site's badges and name (its siblings,
+    // drawn after it) stay on top of the moving picture
     box.append(peekVideo);
     peekCard = box; peekName = name;
     // The card still names an old-style ".../master/<id>_240p.m3u8", which the
@@ -6851,6 +8862,9 @@
   }
   function onPeekOver(ev) {
     if (!SCE.settings.hoverPreview || document.hidden) return;
+    // a touch (or a pen) is not a hover: on phones and tablets the card opens
+    // the room, and a preview would only sit over what was being tapped
+    if ((ev.pointerType && ev.pointerType !== 'mouse') || !canHover()) { if (peekCard) peekStop(); return; }
     const t = ev.target;
     if (!t || t.nodeType !== 1 || isOurs(t)) return;
     const hit = peekNameOf(t);
@@ -6925,111 +8939,478 @@
     openOurVr();
   }
 
-  // ---------- room controls: StreaMonitor record button ----------
-  // The site leaves .view-cam-controls-wrapper__left empty; our button goes there.
-  let recBtn, vrBtn;
-  function ensureRec() {
-    const slot = document.querySelector('.view-cam-controls-wrapper__left');
-    if (!slot) return;
-    if (!recBtn || !recBtn.isConnected || recBtn.parentElement !== slot) {
-      if (!vrBtn || !vrBtn.isConnected) {
-        vrBtn = button('sce-btn sce-vr', 'VR', () => openOurVr(),
-          'Unwrap her VR picture here and drag to look around');
-        slot.append(vrBtn);
-      }
-      recBtn = button('sce-btn sce-rec', '', () => toggleRecMenu(), 'Record this room with StreaMonitor');
-      recBtn.setAttribute('aria-haspopup', 'menu');
-      recBtn.append(el('span', 'sce-led'), el('span', 'sce-rec-label', 'REC'));
-      slot.append(recBtn);
-    }
-    paintRec();
-  }
-  // The REC menu: asks what to record instead of guessing.
-  let recMenu;
-  function closeRecMenu() { if (recMenu) { recMenu.remove(); recMenu = null; } }
-  function toggleRecMenu() {
-    if (recMenu) return closeRecMenu();
+  // ---------- the room button ----------
+  // The site leaves .view-cam-controls-wrapper__left empty, and on a phone it
+  // is just wide enough for one round button. So there is exactly one: it
+  // shows whether the stream is alive, whether the recorder has her, and the
+  // clock of a show you are in — and it opens the room menu, which holds
+  // everything that used to be spread over the player and the chat.
+  let roomBtn, roomDot, roomLabel, roomRec;
+  const myShow = () => {
+    const s = SCE.counter.show;
+    return s && (!SCE.currentModelId || String(s.modelId) === String(SCE.currentModelId)) ? s : null;
+  };
+  const recState = () => {
     const S = SCE.streamon;
     const model = SCE.modelNames[SCE.currentModelId] || '';
-    const inst = S.instances.find(i => i.base === S.active);
-    if (!inst || !inst.token || !model) { SCE.ui.toggle('rec'); return; }
-    const e = S.entries(model);
-    const item = (label, sub, onClick, cls) => {
-      const b = button('sce-rec-item ' + (cls || ''), '', () => { closeRecMenu(); onClick(); });
-      b.append(el('span', '', label));
-      if (sub) b.append(el('small', '', sub));
-      return b;
+    const e = S && model ? S.entries(model) : {};
+    return { model, e, any: !!(e.SC || e.SCVR), rec: !!((e.SC && e.SC.recording) || (e.SCVR && e.SCVR.recording)) };
+  };
+  const drmNow = () => (SCE.room && SCE.room.drm && SCE.room.drm.on ? SCE.room.drm : null);
+  const streamStats = () => (SCE.settings.videoHud && SCE.video && SCE.video.el && SCE.video.stats) || null;
+  function streamText(st, long) {
+    if (!st) return '';
+    const res = st.height ? `${st.height}p` : '';
+    return [st.state, res, long && st.fps ? `${st.fps} fps` : '', drmNow() ? 'DRM' : ''].filter(Boolean).join(' · ');
+  }
+  function ensureRoom() {
+    const slot = document.querySelector('.view-cam-controls-wrapper__left');
+    if (!slot) {
+      if (roomBtn) { roomBtn.remove(); roomBtn = null; }
+      if (stripEl) { stripEl.remove(); stripEl = null; }
+      closeMenu();
+      return;
+    }
+    if (!roomBtn || !roomBtn.isConnected || roomBtn.parentElement !== slot) {
+      if (roomBtn) roomBtn.remove();
+      roomBtn = button('sce-rbtn', '', () => toggleMenu(), 'SC Enhancer: stream, recorder, player tools');
+      roomBtn.innerHTML = ICON; // static markup defined above
+      roomDot = el('span', 'sce-dot sce-idle');
+      roomLabel = el('span', 'sce-rbtn-label');
+      roomRec = el('span', 'sce-rbtn-rec', 'REC');
+      roomBtn.append(roomDot, roomLabel, el('span', 'sce-rbtn-recdot'), roomRec);
+      roomFit = '';
+      roomBtn.setAttribute('aria-haspopup', 'menu');
+      roomBtn.setAttribute('aria-expanded', String(!!menu));
+      slot.append(roomBtn);
+    }
+    ensureStrip(slot);
+    paintRoom();
+  }
+  function paintRoom() {
+    if (!roomBtn) return;
+    const st = streamStats(), show = myShow(), r = recState(), fmt = SCE.fmt;
+    const tone = 'sce-dot sce-' + (st ? st.tone : 'idle');
+    if (roomDot.className !== tone) roomDot.className = tone;
+    let low = false;
+    if (show) {
+      const rate = show.rate || 0, bal = typeof SCE.counter.balance === 'number' ? SCE.counter.balance : null;
+      low = rate > 0 && bal != null && Math.floor(bal / rate) <= 3;
+    }
+    setText(roomLabel, show ? fmt.clock(SCE.showElapsed()) : streamText(st, false));
+    roomBtn.classList.toggle('sce-inshow', !!show);
+    roomBtn.classList.toggle('sce-low', low);
+    roomBtn.classList.toggle('sce-recording', r.rec);
+    roomBtn.classList.toggle('sce-added', r.any && !r.rec);
+    setText(roomRec, r.rec ? 'REC' : 'Added');
+    const drm = drmNow();
+    const title = [
+      show ? `${fmt.showName(show.type)} running for ${fmt.clock(SCE.showElapsed())}` : '',
+      st ? `Stream: ${streamText(st, true)}` : '',
+      drm ? `DRM-protected${drm.keySystem ? ' (' + drm.keySystem + ')' : ''}: the site plays it, but it cannot be recorded or opened in our own VR player` : '',
+      r.rec ? 'StreaMonitor is recording this room' : r.any ? 'Added on StreaMonitor, not recording right now' : '',
+      'Click for the recorder, player tools and stream details',
+    ].filter(Boolean).join('. ');
+    if (roomBtn.title !== title) { roomBtn.title = title; roomBtn.setAttribute('aria-label', title); }
+    fitRoom();
+  }
+  // The bar belongs to the site's buttons. Ours spells its state out only
+  // while every one of them keeps its place and its size; the moment the row
+  // would run over, it folds to a 40px round button. Measured, not guessed,
+  // and measured again only when the words or the bar's width change.
+  // … and when the bar has no room even for that (a phone, a long favourite
+  // count), ours leaves the bar altogether and the menu opens from one more
+  // icon on the chat's tab rail instead.
+  let roomFit = '', roomOut = false;
+  function fitRoom() {
+    const wrap = roomBtn.closest('.view-cam-controls-wrapper') || roomBtn.parentElement;
+    const key = [roomLabel.textContent.length, roomBtn.className, wrap.clientWidth, window.innerWidth].join('|');
+    if (key === roomFit) return;
+    roomFit = key;
+    // the site's controls as they are without ours …
+    roomBtn.dataset.out = '1';
+    const theirs = [...wrap.querySelectorAll('button, a[href], [role="button"]')].filter(k => k !== roomBtn && k.getClientRects().length);
+    const before = theirs.map(k => k.getBoundingClientRect().width);
+    // … nothing of theirs may get narrower or leave the bar
+    const fits = () => {
+      const wr = wrap.getBoundingClientRect();
+      if (wrap.scrollWidth > wrap.clientWidth + 1) return false;
+      return theirs.every((k, i) => {
+        const r = k.getBoundingClientRect();
+        return r.width >= before[i] - 0.5 && r.right <= wr.right + 1 && r.left >= wr.left - 1;
+      });
     };
-    // the recorder's own status for the entry: Public / Private / Offline / Error / RateLimit / … (statusToString)
-    const state = m => !m ? null : m.recording ? 'recording' : !m.running ? 'stopped' : SCE.streamon.describe(m);
-    recMenu = el('div', 'sce-rec-menu');
-    recMenu.setAttribute('role', 'menu');
-    recMenu.append(el('div', 'sce-rec-title', `${model} on ${inst.name}`));
-    recMenu.append(e.SC ? item('Remove normal stream', state(e.SC), () => S.remove(model, 'SC'), 'sce-rec-rm')
-      : item('Record normal stream', 'adds it, starts when live', () => S.register(model, 'SC')));
-    recMenu.append(e.SCVR ? item('Remove VR stream', state(e.SCVR), () => S.remove(model, 'SCVR'), 'sce-rec-rm')
-      : item('Record VR stream', 'the VR feed, if the room has one', () => S.register(model, 'SCVR')));
-    if (!e.SC || !e.SCVR) recMenu.append(item('Record both', 'normal + VR', () => S.register(model, 'SC*')));
-    if (e.SC && e.SCVR) recMenu.append(item('Remove both', '', () => S.remove(model, 'SC*'), 'sce-rec-rm'));
-    recMenu.append(item('Open recorder panel…', 'files, other instances', () => SCE.ui.toggle('rec')));
-    recBtn.parentElement.style.position = recBtn.parentElement.style.position || 'relative';
-    recBtn.after(recMenu);
-    const away = ev => { if (!recMenu || recMenu.contains(ev.target) || ev.target === recBtn) return; closeRecMenu(); document.removeEventListener('pointerdown', away, true); };
-    setTimeout(() => document.addEventListener('pointerdown', away, true), 0);
+    const alreadyOver = !fits(); // the site's own bar runs over: not ours to judge by
+    delete roomBtn.dataset.out;
+    roomBtn.dataset.compact = '1';
+    let out = false;
+    if (!alreadyOver) {
+      if (!fits()) out = true;
+      else if (window.innerWidth >= 480) { // a phone keeps the round button
+        delete roomBtn.dataset.compact;
+        if (!fits()) roomBtn.dataset.compact = '1';
+      }
+    }
+    if (out) roomBtn.dataset.out = '1';
+    if (out !== roomOut) { roomOut = out; ensureMenuTab(); }
+  }
+  // what the menu opens from: the room button, or what stands in for it
+  function menuAnchor() {
+    if (roomBtn && roomBtn.getClientRects().length) return roomBtn;
+    if (menuTab && menuTab.getClientRects().length) return menuTab;
+    if (stripEl && stripEl.getClientRects().length) return stripEl;
+    return null;
   }
 
-  function paintRec() {
-    if (!recBtn || !SCE.streamon) return;
-    const model = SCE.modelNames[SCE.currentModelId] || '';
-    const e = model ? SCE.streamon.entries(model) : {};
-    const any = e.SC || e.SCVR;
-    const rec = (e.SC && e.SC.recording) || (e.SCVR && e.SCVR.recording);
-    recBtn.classList.toggle('sce-on', !!rec);
-    recBtn.classList.toggle('sce-over', !!any && !rec);
-    recBtn.querySelector('.sce-rec-label').textContent = rec ? 'REC' : any ? 'Added' : 'REC';
-    recBtn.setAttribute('aria-label', rec ? 'Recording this room with StreaMonitor' : any ? 'Added on StreaMonitor' : 'Record this room');
-    recBtn.title = rec ? 'StreaMonitor is recording this room (click for VR / remove)' : any ? 'Added on StreaMonitor, not recording right now (click to manage)' : 'Record this room with StreaMonitor (one click)';
-  }
-
-  // ---------- room bar: token stats strip ----------
-  // The site leaves .view-cam-controls-wrapper__center empty; a compact strip
-  // there shows the money picture for this room: what the room has been tipped
-  // since you arrived, your share, and your balance.
-  let statsEl;
-  function ensureStats() {
-    const slot = document.querySelector('.view-cam-controls-wrapper__center');
-    if (!slot) return;
-    if (!statsEl || !statsEl.isConnected || statsEl.parentElement !== slot) {
-      statsEl = button('sce-btn sce-stats', '', e => (e.shiftKey || e.ctrlKey || e.metaKey) || !SCE.currentModelId
-        ? SCE.ui.toggle('tokens') : SCE.ui.openPerformer(SCE.currentModelId),
-      'Her income while you watched: payout, her cut, tip menu and rates (Shift+click for the token panel)');
-      slot.append(statsEl);
+  // ---------- the money line ----------
+  // A second line of the room bar, in the flow of the page: what the room has
+  // been tipped since you arrived, her share, what came from you, your balance
+  // — and, while a show of yours is running, how long, what it has cost, what
+  // reaches her and how much longer the balance lasts. Nothing is laid over
+  // the picture any more.
+  let stripEl;
+  function ensureStrip(slot) {
+    const host = slot.closest('.view-cam-controls') || (slot.parentElement && slot.parentElement.parentElement);
+    if (!host) return;
+    if (!stripEl || !stripEl.isConnected || stripEl.parentElement !== host) {
+      if (stripEl) stripEl.remove();
+      stripEl = button('sce-strip', '', e => stripEl.classList.contains('sce-strip--menu') ? toggleMenu()
+        : (e.shiftKey || e.ctrlKey || e.metaKey) || !SCE.currentModelId
+          ? SCE.ui.toggle('tokens') : SCE.ui.openPerformer(SCE.currentModelId));
+      stripKey = '';
+      host.append(stripEl);
     }
     paintStats();
   }
+  let stripKey = '';
   function paintStats() {
-    if (!statsEl) return;
+    paintRoom();
+    if (!stripEl) return;
     const c = SCE.counter, fmt = SCE.fmt;
     const m = c.models[SCE.currentModelId];
-    const cell = (label, value, cls) => { const s = el('span', 'sce-stat ' + (cls || '')); s.append(el('b', '', value), el('small', '', label)); return s; };
     const sh0 = SCE.share(SCE.currentModelId), sh = SCE.settings.showShares && sh0.studio ? sh0 : null;
     const show = c.show && String(c.show.modelId) === String(SCE.currentModelId) ? c.show : null;
     const cost = show ? SCE.showCost() : null;
     const away = !show ? SCE.away(SCE.currentModelId) : null;
-    statsEl.textContent = '';
-    statsEl.classList.toggle('sce-live-show', !!show);
-    statsEl.classList.toggle('sce-away-show', !!away);
-    statsEl.append(...[
-      show ? cell(`${fmt.showName(show.type)} · ${show.rate ? fmt.amt(show.rate) + '/min' : 'per minute'}`, `${fmt.clock(SCE.showElapsed())} · ${cost.estimated ? '~' : ''}${fmt.amt(cost.tokens)}`, 'sce-stat-show') : null,
-      away ? cell(`${fmt.showName(away.type)} with someone${away.rate ? ` · ${fmt.amt(away.rate)}/min` : ''}`, `${fmt.clock(away.sec)} · ~${fmt.amt(away.est + away.spyEst)}`, 'sce-stat-away') : null,
-      cell('room tips', fmt.amt(m ? m.room : 0), 'sce-stat-room'),
-      sh ? cell(`${(sh.name || 'she').split(/\s/)[0]} keeps`, fmt.cut(m ? m.room : 0, SCE.currentModelId), 'sce-stat-cut') : null,
-      cell('from you', fmt.amt(m ? m.mine : 0)),
-      cell('balance', typeof c.balance === 'number' ? (c.balanceEstimated ? '~' : '') + fmt.amt(c.balance) : '–'),
-    ].filter(Boolean));
-    statsEl.title = (show ? `${fmt.showName(show.type)} running for ${fmt.clock(SCE.showElapsed())}: ${cost.estimated ? 'about ' : ''}${fmt.tk(cost.tokens)} so far${m && m.showSec ? ` (earlier shows here: ${fmt.clock(m.showSec)}, ${fmt.tk(m.showTokens || 0)})` : ''}. ` : '')
+    const cells = [];
+    let low = false;
+    if (show) {
+      const rate = show.rate || 0;
+      cells.push([`${fmt.showName(show.type)}${rate ? ' · ' + fmt.amt(rate) + '/min' : ''}`, `${fmt.clock(SCE.showElapsed())} · ${cost.estimated ? '~' : ''}${fmt.amt(cost.tokens)}`, 'sce-stat-show']);
+      if (SCE.settings.privateTimer !== false) {
+        const name = (SCE.modelNames[show.modelId] || '').split(/[\s_-]/)[0];
+        const kept = fmt.kept(cost.tokens, show.modelId);
+        if (kept && SCE.settings.showShares) cells.push([`${name || 'she'} gets`, kept, 'sce-stat-cut']);
+        const bal = typeof c.balance === 'number' ? c.balance : null;
+        const left = rate > 0 && bal != null ? Math.floor(bal / rate) : null;
+        if (left != null) {
+          low = left <= 3;
+          cells.push(['balance lasts', left >= 120 ? 'over 2 hours' : `${left} more min`, low ? 'sce-stat-warn' : '']);
+        }
+      }
+    }
+    if (away) cells.push([`${fmt.showName(away.type)} with someone${away.rate ? ` · ${fmt.amt(away.rate)}/min` : ''}`, `${fmt.clock(away.sec)} · ~${fmt.amt(away.est + away.spyEst)}`, 'sce-stat-away']);
+    cells.push(['room tips', fmt.amt(m ? m.room : 0), 'sce-stat-room']);
+    if (sh) cells.push([`${(sh.name || 'she').split(/\s/)[0]} keeps`, fmt.cut(m ? m.room : 0, SCE.currentModelId), 'sce-stat-cut']);
+    cells.push(['from you', fmt.amt(m ? m.mine : 0), '']);
+    cells.push(['balance', typeof c.balance === 'number' ? (c.balanceEstimated ? '~' : '') + fmt.amt(c.balance) : '–', '']);
+    const key = JSON.stringify(cells);
+    if (key !== stripKey) {
+      stripKey = key;
+      stripEl.textContent = '';
+      for (const [label, value, cls] of cells) {
+        const s = el('span', 'sce-stat ' + (cls || ''), label);
+        s.append(el('b', '', value));
+        stripEl.append(s);
+      }
+    }
+    stripEl.classList.toggle('sce-strip--live', !!show || !!away);
+    stripEl.classList.toggle('sce-low', low);
+    const title = (show ? `${fmt.showName(show.type)} running for ${fmt.clock(SCE.showElapsed())}: ${cost.estimated ? 'about ' : ''}${fmt.tk(cost.tokens)} so far${m && m.showSec ? ` (earlier shows here: ${fmt.clock(m.showSec)}, ${fmt.tk(m.showTokens || 0)})` : ''}. ` : '')
       + (away ? `She is in a ${fmt.showName(away.type).toLowerCase()} with someone else for ${fmt.clock(away.sec)}: about ${fmt.tk(away.est)} at ${fmt.tk(away.rate)}/min${away.spyEst ? ` + ${fmt.tk(away.spyEst)} from spies` : ''} (estimate). ` : '')
-      + `Tips this room received since you arrived (${m ? m.count : 0} tips)${sh ? `, the ${sh.pct}% she keeps of that` : ''}, what you sent, and your balance. Click for the full breakdown.`;
+      + `Tips this room received since you arrived (${m ? m.count : 0} tips)${sh ? `, the ${sh.pct}% she keeps of that` : ''}, what you sent, and your balance. Click for her income (Shift+click for the token panel).`;
+    if (stripEl.title !== title) stripEl.title = title;
+    if (menu) tickMenu();
+  }
+
+  // ---------- the room menu ----------
+  // Recorder, player tools, VR views, stream details, the chat filter and the
+  // ways into the panel: one menu, opened from the room button. It is built
+  // when opened, rebuilt only when what it lists changes, and the numbers that
+  // tick (stream health, the show clock) are written in place.
+  let menu = null, menuBack = null, menuKey = '', menuAdjust = false;
+  let mStreamDot, mStreamText, mStatsBox, mShowBox, mSpeedBtn;
+  function closeMenu() {
+    if (!menu) return;
+    menu.remove(); menu = null;
+    if (menuBack) { menuBack.remove(); menuBack = null; }
+    mStreamDot = mStreamText = mStatsBox = mShowBox = mSpeedBtn = null;
+    window.removeEventListener('resize', placeMenu);
+    window.removeEventListener('scroll', placeMenu, true);
+    document.removeEventListener('keydown', menuKeys, true);
+    if (roomBtn) roomBtn.setAttribute('aria-expanded', 'false');
+    if (menuTab) menuTab.setAttribute('aria-expanded', 'false');
+  }
+  function menuKeys(e) {
+    if (e.key !== 'Escape' || !menu) return;
+    e.preventDefault(); e.stopPropagation();
+    closeMenu();
+    const a = menuAnchor();
+    if (a) try { a.focus(); } catch (err) {}
+  }
+  function toggleMenu() {
+    if (menu) return closeMenu();
+    if (!menuAnchor()) return;
+    menuBack = el('div', 'sce-menu-back');
+    menuBack.addEventListener('pointerdown', e => { e.preventDefault(); e.stopPropagation(); closeMenu(); });
+    menuBack.addEventListener('click', e => { e.preventDefault(); e.stopPropagation(); });
+    menu = el('div', 'sce-menu');
+    menu.setAttribute('role', 'menu');
+    menu.setAttribute('aria-label', 'SC Enhancer room menu');
+    menu.tabIndex = -1;
+    // nothing pressed in the menu may reach the page under it
+    for (const type of ['mousedown', 'mouseup', 'dblclick', 'pointerdown', 'click']) menu.addEventListener(type, e => e.stopPropagation());
+    menuKey = '';
+    document.body.append(menuBack, menu);
+    if (roomBtn) roomBtn.setAttribute('aria-expanded', 'true');
+    if (menuTab) menuTab.setAttribute('aria-expanded', 'true');
+    renderMenu();
+    window.addEventListener('resize', placeMenu);
+    window.addEventListener('scroll', placeMenu, true);
+    document.addEventListener('keydown', menuKeys, true);
+    try { menu.focus({ preventScroll: true }); } catch (e) {}
+  }
+  // Beside the button, on whichever side has the room; the stylesheet turns it
+  // into a bottom sheet on phones and ignores these.
+  function placeMenu() {
+    if (!menu) return;
+    const anchor = menuAnchor();
+    if (!anchor) return closeMenu();
+    const r = anchor.getBoundingClientRect(), vw = window.innerWidth, vh = window.innerHeight;
+    const w = Math.min(304, vw - 16);
+    const above = r.top - 14, below = vh - r.bottom - 14;
+    const up = above >= 360 || above >= below;
+    const s = menu.style;
+    s.left = Math.round(Math.max(8, Math.min(r.left, vw - w - 8))) + 'px';
+    s.maxHeight = Math.max(160, Math.round(up ? above : below)) + 'px';
+    if (up) { s.top = 'auto'; s.bottom = Math.round(vh - r.top + 6) + 'px'; }
+    else { s.bottom = 'auto'; s.top = Math.round(r.bottom + 6) + 'px'; }
+  }
+  const menuItem = (label, sub, onClick, opts) => {
+    const o = opts || {};
+    const b = button('sce-mi ' + (o.cls || ''), '', () => { if (!o.keep) closeMenu(); onClick(); });
+    b.setAttribute('role', o.sw != null ? 'menuitemcheckbox' : 'menuitem');
+    const t = el('span', 'sce-mi-t');
+    t.append(el('span', '', label));
+    if (sub) t.append(el('small', '', sub));
+    b.append(t);
+    if (o.value != null) b.append(el('span', 'sce-mi-v', o.value));
+    if (o.sw != null) { b.setAttribute('aria-checked', String(!!o.sw)); b.append(el('span', 'sce-sw')); }
+    return b;
+  };
+  function menuState() {
+    const V = SCE.video, P = SCE.player, S = SCE.streamon, r = recState();
+    const inst = S && S.instances.find(i => i.base === S.active);
+    const vr = !!(P && P.on && P.isVr && P.isVr());
+    const st = SCE.media.state;
+    return {
+      model: r.model, stream: !!streamStats(), open: !!(V && V.expanded), adjust: menuAdjust, video: !!(V && V.el),
+      show: !!myShow(), drm: !!drmNow(),
+      rec: inst && inst.token && r.model ? [inst.name, r.e.SC ? S.describe(r.e.SC) : null, r.e.SCVR ? S.describe(r.e.SCVR) : null, !!r.e.SC && !!r.e.SC.recording, !!r.e.SCVR && !!r.e.SCVR.recording] : null,
+      hasRec: !!S, vr, mode: vr ? P.mode : '', eye: vr ? P.eye : '', note: (P && P.note) || '',
+      spam: !!SCE.settings.spamFilter, hidden: SCE.spamHidden || 0,
+      media: st.peerId && String(st.peerId) === String(SCE.currentModelId) ? st.items.size : -1,
+      income: !!incomeTab, id: SCE.currentModelId || '',
+    };
+  }
+  function renderMenu() {
+    if (!menu) return;
+    const s = menuState();
+    const key = JSON.stringify(s);
+    if (key === menuKey) { tickMenu(); return; }
+    // someone is dragging a slider: leave the menu be until they let go
+    if (menu.contains(document.activeElement) && document.activeElement.tagName === 'INPUT' && menuKey) { tickMenu(); return; }
+    menuKey = key;
+    const V = SCE.video, P = SCE.player, S = SCE.streamon;
+    const keepScroll = menu.scrollTop;
+    menu.textContent = '';
+    mStreamDot = mStreamText = mStatsBox = mShowBox = mSpeedBtn = null;
+
+    const head = el('div', 'sce-menu-head');
+    head.append(el('b', '', s.model || 'SC Enhancer'));
+    const x = button('sce-menu-x', '×', () => closeMenu(), 'Close');
+    x.setAttribute('aria-label', 'Close');
+    head.append(x);
+    menu.append(head);
+
+    if (s.show) { mShowBox = el('div', 'sce-showbox'); mShowBox.setAttribute('role', 'status'); menu.append(mShowBox); }
+    if (s.note) menu.append(el('div', 'sce-menu-note', s.note));
+
+    if (s.stream) {
+      const b = menuItem('', s.open ? 'Hide the stream details' : 'Stream details', () => { V.expanded = !V.expanded; renderMenu(); }, { keep: true, cls: 'sce-stream' });
+      mStreamDot = el('span', 'sce-dot sce-idle');
+      mStreamText = b.querySelector('.sce-mi-t > span');
+      b.prepend(mStreamDot);
+      b.setAttribute('aria-expanded', String(s.open));
+      menu.append(b);
+      if (s.open) { mStatsBox = el('div', 'sce-kv'); menu.append(mStatsBox); }
+    }
+
+    if (s.hasRec) {
+      menu.append(el('div', 'sce-mh', s.rec ? `Recorder · ${s.rec[0]}` : 'Recorder'));
+      if (!s.rec) {
+        menu.append(menuItem('Set up the recorder…', 'StreaMonitor: pick an instance and sign in', () => SCE.ui.toggle('rec')));
+      } else {
+        const model = s.model, e = S.entries(model);
+        // the recorder's own status for the entry: Public / Private / Offline / Error / RateLimit / … (statusToString)
+        const state = m => !m ? null : m.recording ? 'recording' : !m.running ? 'stopped' : S.describe(m);
+        menu.append(e.SC ? menuItem('Remove normal stream', state(e.SC), () => S.remove(model, 'SC'), { cls: 'sce-danger' })
+          : menuItem('Record normal stream', 'adds it, starts when live', () => S.register(model, 'SC')));
+        menu.append(e.SCVR ? menuItem('Remove VR stream', state(e.SCVR), () => S.remove(model, 'SCVR'), { cls: 'sce-danger' })
+          : menuItem('Record VR stream', 'the VR feed, if the room has one', () => S.register(model, 'SCVR')));
+        if (!e.SC || !e.SCVR) menu.append(menuItem('Record both', 'normal + VR', () => S.register(model, 'SC*')));
+        if (e.SC && e.SCVR) menu.append(menuItem('Remove both', '', () => S.remove(model, 'SC*'), { cls: 'sce-danger' }));
+        menu.append(menuItem('Open the recorder…', 'files, other instances', () => { if (recTab && recBox) setRecOpen(!recOpen); else SCE.ui.toggle('rec'); }));
+      }
+    }
+
+    if (s.vr) {
+      menu.append(el('div', 'sce-mh', 'VR view'));
+      menu.append(menuItem('Watch her VR feed', s.mode !== 'flat' ? 'on — the flat room is paused' : 'instead of the flat room (or press V)',
+        () => { P.toggleVr(); renderMenu(); }, { keep: true, sw: s.mode !== 'flat' }));
+      if (s.mode !== 'flat') {
+        const seg = el('div', 'sce-seg');
+        const pick = (label, act, on, title) => { const b = button('', label, () => { P.act(act); renderMenu(); }, title); if (on != null) b.setAttribute('aria-pressed', String(on)); seg.append(b); };
+        pick('Flat VR', 'look', s.mode === 'look', 'The fish-eye opened out flat — drag to look about, wheel or pinch to zoom');
+        pick('Both eyes', 'pair', s.mode === 'pair', 'Exactly as it is sent: the two cameras side by side');
+        pick(s.mode === 'eye' ? (s.eye === 'r' ? 'Right eye' : 'Left eye') : 'One eye', 'eye', s.mode === 'eye', 'One of the two cameras; press again for the other');
+        if (s.mode === 'look') pick('Recentre', 'centre', null, 'Back to the middle, at the usual width');
+        menu.append(seg);
+      }
+    }
+
+    if (s.video && SCE.settings.videoHud) {
+      menu.append(el('div', 'sce-mh', 'Player'));
+      const seg = el('div', 'sce-seg');
+      seg.append(button('', 'Go live', () => { V.toLive(); closeMenu(); }, 'Jump to the newest moment of the stream'));
+      mSpeedBtn = button('', '1×', () => V.cycleSpeed(), 'Playback speed');
+      seg.append(mSpeedBtn,
+        button('', 'Pop out', () => { closeMenu(); V.pip(); }, 'Picture-in-picture'),
+        button('', 'Screenshot', () => { V.shot(); closeMenu(); }, 'Save the current frame'));
+      const adj = button('', 'Adjust', () => { menuAdjust = !menuAdjust; renderMenu(); }, 'Brightness, contrast, colour');
+      adj.setAttribute('aria-pressed', String(menuAdjust));
+      seg.append(adj);
+      menu.append(seg);
+      if (menuAdjust) menu.append(buildAdjust());
+    }
+
+    menu.append(el('div', 'sce-mh', 'Chat'));
+    menu.append(menuItem('Hide repeated messages', s.spam ? (s.hidden ? `${s.hidden} hidden so far` : 'on') : 'pasted over and over',
+      () => SCE.setSetting('spamFilter', !SCE.settings.spamFilter), { keep: true, sw: s.spam }));
+    if (s.media >= 0) menu.append(menuItem('Photos and videos', 'of your conversation with her', () => SCE.ui.openGallery(), { value: s.media ? String(s.media) : '' }));
+
+    menu.append(el('div', 'sce-mh', 'More'));
+    if (s.id) menu.append(menuItem('Her income', 'payout, her cut, tip menu and rates',
+      () => { if (incomeTab && incomeBox) setIncomeOpen(!incomeOpen); else SCE.ui.openPerformer(SCE.currentModelId); }));
+    menu.append(menuItem('Token counter', 'what you spent, room by room', () => SCE.ui.toggle('tokens')));
+    menu.append(menuItem('Find models', 'new only, country + age, live previews', () => openFind()));
+    menu.append(menuItem('All settings', 'the SC Enhancer panel (Alt+S)', () => SCE.ui.toggle()));
+
+    placeMenu();
+    menu.scrollTop = keepScroll;
+    tickMenu();
+  }
+  function buildAdjust() {
+    const V = SCE.video;
+    const adjust = el('div', 'sce-adjust');
+    const f = Object.assign({ b: 100, c: 100, s: 100 }, SCE.settings.videoFilter);
+    const sliders = {};
+    for (const [key, label] of [['b', 'Brightness'], ['c', 'Contrast'], ['s', 'Colour']]) {
+      const row = el('label', '', label);
+      const input = el('input');
+      input.type = 'range'; input.min = '50'; input.max = '200'; input.step = '5'; input.value = String(f[key]);
+      input.addEventListener('input', () => {
+        f[key] = Number(input.value);
+        SCE.settings.videoFilter = Object.assign({}, f);
+        V.applyFilter();
+      });
+      input.addEventListener('change', () => SCE.setSetting('videoFilter', Object.assign({}, f)));
+      sliders[key] = input;
+      row.append(input);
+      adjust.append(row);
+    }
+    adjust.append(button('', 'Reset', () => {
+      for (const k of ['b', 'c', 's']) { f[k] = 100; sliders[k].value = '100'; }
+      SCE.setSetting('videoFilter', { b: 100, c: 100, s: 100 });
+    }));
+    return adjust;
+  }
+  // the parts that tick
+  function tickMenu() {
+    if (!menu) return;
+    const st = streamStats(), fmt = SCE.fmt;
+    if (mStreamDot && st) {
+      const tone = 'sce-dot sce-' + st.tone;
+      if (mStreamDot.className !== tone) mStreamDot.className = tone;
+      setText(mStreamText, streamText(st, true) || 'Stream');
+    }
+    if (mSpeedBtn && st) setText(mSpeedBtn, `${st.rate}×`);
+    if (mStatsBox && st) {
+      const drm = drmNow();
+      const rows = [
+        ['Status', st.state],
+        ['Resolution', st.width ? `${st.width}×${st.height}` : '–'],
+        ['Frame rate', st.fps ? `${st.fps} fps` : '–'],
+        ['Dropped frames', st.frames ? `${st.dropped} of ${st.frames}` : '–'],
+        ['Buffer ahead', `${st.buffer.toFixed(1)} s`],
+        ['Behind live', `${st.behind.toFixed(1)} s`],
+        ['Incoming', st.kbps ? `${st.kbps >= 1000 ? (st.kbps / 1000).toFixed(1) + ' Mbit/s' : st.kbps + ' kbit/s'}` : (st.segments ? 'receiving' : '–')],
+        ['Last data', st.sinceData < 1.5 ? 'now' : `${st.sinceData.toFixed(0)} s ago`],
+        ['Speed', `${st.rate}×`],
+      ];
+      if (drm) rows.push(['Protection', 'DRM' + (drm.keySystem ? ` · ${drm.keySystem}` : '') + (drm.via ? ` (${drm.via})` : '')]);
+      // Age, when the room gave us one. An exact year if the server has it, the
+      // band's range (e.g. 22–29) when it only tags a band, both when it has
+      // both. Shown only when there is something real to show.
+      const a = SCE.room && SCE.room.age;
+      if (a && (a.exact || a.lo)) {
+        const range = a.lo ? `${a.lo}–${a.hi}` : '';
+        const txt = a.exact ? (range ? `${a.exact} (${range})` : `${a.exact}`) : range;
+        rows.push(['Age', txt + (a.exact ? '' : ' · band')]);
+      }
+      if (mStatsBox.children.length !== rows.length) {
+        mStatsBox.textContent = '';
+        for (const [k] of rows) { const row = el('div'); row.append(el('span', '', k), el('span')); mStatsBox.append(row); }
+      }
+      rows.forEach(([, val], i) => setText(mStatsBox.children[i].lastChild, val));
+    }
+    const show = myShow();
+    if (mShowBox && show) {
+      // the private show counter: how long, what it has cost, what reaches
+      // her, and how much longer the balance lasts
+      const id = show.modelId, sec = SCE.showElapsed(), cost = SCE.showCost(), rate = show.rate || 0;
+      const bal = typeof SCE.counter.balance === 'number' ? SCE.counter.balance : null;
+      const left = rate > 0 && bal != null ? Math.floor(bal / rate) : null;
+      const name = (SCE.modelNames[id] || '').split(/[\s_-]/)[0];
+      const kept = fmt.kept(cost.tokens, id);
+      const rows = [['Cost so far', `${cost.estimated ? '~' : ''}${fmt.amt(cost.tokens)}`, 'sce-priv-cost'], ['Per minute', rate ? fmt.amt(rate) : '–', '']];
+      if (kept && SCE.settings.showShares) rows.push([`${name || 'She'} gets`, kept, 'sce-priv-her']);
+      if (left != null) rows.push(['Balance lasts', left >= 120 ? 'over 2 hours' : `${left} more minute${left === 1 ? '' : 's'}`, left <= 3 ? 'sce-priv-warn' : '']);
+      if (mShowBox.children.length !== rows.length + 2) {
+        mShowBox.textContent = '';
+        mShowBox.append(el('div', 'sce-priv-head'), el('div', 'sce-priv-time'));
+        for (const r of rows) { const d = el('div', 'sce-priv-row'); d.append(el('span'), el('b')); mShowBox.append(d); }
+      }
+      setText(mShowBox.children[0], `${fmt.showName(show.type)}${name ? ' · ' + name : ''}`);
+      setText(mShowBox.children[1], fmt.clock(sec));
+      rows.forEach(([l, v, cls], i) => {
+        const d = mShowBox.children[i + 2];
+        const c = 'sce-priv-row ' + cls;
+        if (d.className !== c) d.className = c;
+        setText(d.firstChild, l); setText(d.lastChild, v);
+      });
+      mShowBox.classList.toggle('sce-low', left != null && left <= 3);
+    }
   }
 
   // ---------- bulk adverts inside a conversation ----------
@@ -7114,51 +9495,6 @@
   function restoreMassNodes() {
     for (const n of document.querySelectorAll('[data-sce-mass]')) { n.style.display = ''; delete n.dataset.sceMass; }
     for (const n of document.querySelectorAll('[data-sce-day]')) { n.style.display = ''; delete n.dataset.sceDay; }
-  }
-
-  // ---------- the private show counter ----------
-  // While a show of yours is running it sits on the player: how long, what it
-  // has cost, what reaches her, and how much longer the balance lasts.
-  let privBox;
-  function ensurePrivate() {
-    const show = SCE.counter.show;
-    const on = !!show && SCE.settings.privateTimer !== false;
-    if (!on) { if (privBox) { privBox.remove(); privBox = null; } return; }
-    const slot = document.querySelector('.video-player, .ViewCamWrapper__video, [class*="ViewCamWrapper__video"]');
-    if (!slot) return;
-    if (!privBox || !privBox.isConnected || privBox.parentElement !== slot) {
-      privBox = el('div', 'sce-priv');
-      privBox.setAttribute('role', 'status');
-      if (getComputedStyle(slot).position === 'static') slot.style.position = 'relative';
-      slot.append(privBox);
-    }
-    paintPrivate();
-  }
-  function paintPrivate() {
-    if (!privBox) return;
-    const show = SCE.counter.show;
-    if (!show) { privBox.remove(); privBox = null; return; }
-    const fmt = SCE.fmt, id = show.modelId;
-    const sec = SCE.showElapsed();
-    const cost = SCE.showCost();
-    const rate = show.rate || 0;
-    const bal = typeof SCE.counter.balance === 'number' ? SCE.counter.balance : null;
-    const left = rate > 0 && bal != null ? Math.floor(bal / rate) : null;
-    const name = (SCE.modelNames[id] || '').split(/[\s_-]/)[0];
-    const kept = fmt.kept(cost.tokens, id);
-    const row = (l, v, cls) => { const d = el('div', 'sce-priv-row ' + (cls || '')); d.append(el('span', '', l), el('b', '', v)); return d; };
-    privBox.textContent = '';
-    privBox.append(el('div', 'sce-priv-head', `${fmt.showName(show.type)}${name ? ' · ' + name : ''}`));
-    privBox.append(el('div', 'sce-priv-time', fmt.clock(sec)));
-    privBox.append(row('Cost so far', `${cost.estimated ? '~' : ''}${fmt.amt(cost.tokens)}`, 'sce-priv-cost'));
-    privBox.append(row('Per minute', rate ? fmt.amt(rate) : '–'));
-    if (kept && SCE.settings.showShares) privBox.append(row(`${name || 'She'} gets`, kept, 'sce-priv-her'));
-    if (left != null) {
-      const warn = left <= 3;
-      privBox.append(row('Balance lasts', left >= 120 ? 'over 2 hours' : `${left} more minute${left === 1 ? '' : 's'}`, warn ? 'sce-priv-warn' : ''));
-      privBox.classList.toggle('sce-priv-low', warn);
-    }
-    privBox.title = `${fmt.showName(show.type)} running for ${fmt.clock(sec)}. ${cost.estimated ? 'About ' : ''}${fmt.tk(cost.tokens)} so far${rate ? ` at ${fmt.tk(rate)} a minute` : ''}.`;
   }
 
   // ---------- translating what people write ----------
@@ -7316,31 +9652,152 @@
       break;
     }
     if (!head) return;
-    cleanBtn = button('sce-btn sce-sm sce-clean', 'Clean up', () => SCE.ui.openPurge(),
+    cleanBtn = button('sce-btn sce-clean', 'Clean up', () => SCE.ui.openPurge(),
       'Pick the conversations to keep and remove the rest');
     head.append(cleanBtn);
   }
 
-  // ---------- income section under the video ----------
-  // The room page's own info block (.view-cam-info: topic, goal, king) gets the
-  // performer's money picture right after it: tips → payout → her cut, where
-  // your money goes, tip menu and rates. Collapsible; the state is remembered.
+  // ---------- our tabs in the chat's tab bar ----------
+  // "Income" and "Recorder" are tabs like the site's own: its tab class does
+  // the layout, so they are a labelled tab on a wide screen and one more icon
+  // on the phone's rail. Their content takes the chat area while open, and
+  // any of the site's tabs closes it again.
   let incomeBox, incomeBody, incomeTab, incomeInfo = null, incomeKey = '', incomeOpen = false;
+  let recBox, recBody, recTab, recOpen = false, recKey = '';
+  function makeTab(cls, icon, label, title, toggle) {
+    const t = el('div', 'model-chat-nav-item sce-tab ' + cls);
+    t.setAttribute('role', 'tab'); t.tabIndex = 0;
+    t.innerHTML = icon; // static markup defined above
+    t.append(el('span', 'model-chat-nav-item-label', label), el('span', 'model-chat-nav-item-count sce-tab-count'));
+    t.title = title;
+    t.setAttribute('aria-label', label);
+    t.setAttribute('aria-selected', 'false');
+    t.addEventListener('click', e => { e.stopPropagation(); toggle(); });
+    t.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggle(); } });
+    return t;
+  }
   // Our tabs go after the site's tabs and before its trailing "…" settings
   // button, in the order Income, Recorder. Nothing is moved unless the order
   // is actually wrong: a tab that is re-inserted mid-click never gets the click.
+  // The room menu's stand-in on the tab bar, there only while the room button
+  // has had to leave the room bar. With no tab bar to go to, the money line
+  // under the room bar opens the menu instead.
+  let menuTab;
+  function ensureMenuTab() {
+    const nav = document.querySelector('.model-chat-nav');
+    const want = roomOut && !!nav && nav.getClientRects().length > 0;
+    if (!want) { if (menuTab) { const p = menuTab.parentElement; menuTab.remove(); menuTab = null; fitKey = ''; if (p) placeTabs(p); } }
+    else if (!menuTab || !menuTab.isConnected || menuTab.parentElement !== nav) {
+      if (menuTab) menuTab.remove();
+      menuTab = makeTab('sce-menu-tab', ICON, 'Tools', 'SC Enhancer: recorder, player tools and stream details', () => toggleMenu());
+      menuTab.setAttribute('role', 'button');
+      menuTab.removeAttribute('aria-selected');
+      menuTab.setAttribute('aria-haspopup', 'menu');
+      menuTab.setAttribute('aria-expanded', String(!!menu));
+      watchNav(nav);
+      placeTabs(nav);
+    }
+    syncStripMenu();
+  }
+  function syncStripMenu() {
+    if (stripEl) stripEl.classList.toggle('sce-strip--menu', roomOut && !(menuTab && menuTab.getClientRects().length));
+  }
+  // "Media": the photos and videos of your private conversation with her, one
+  // click from the chat bar. If the site has not loaded that conversation yet,
+  // it is pointed at her and crawled before the gallery opens, so the gallery
+  // never shows somebody else's media.
+  let mediaTab;
+  function openRoomMedia() {
+    const me = SCE.me && SCE.me.id, her = SCE.currentModelId;
+    const st = SCE.media && SCE.media.state;
+    if (st && me && her && String(st.peerId) !== String(her)) {
+      SCE.media.onConversation({ url: location.href, userId: me, peerId: her, data: null });
+      SCE.media.loadAll();
+    }
+    SCE.ui.openGallery();
+  }
+  function ensureMediaTab() {
+    const nav = document.querySelector('.model-chat-nav');
+    const want = !!nav && !!SCE.currentModelId && !!(SCE.me && SCE.me.id) && !!SCE.media && !!(SCE.ui && SCE.ui.openGallery);
+    if (!want) { if (mediaTab) { const p = mediaTab.parentElement; mediaTab.remove(); mediaTab = null; fitKey = ''; if (p) placeTabs(p); } return; }
+    if (!mediaTab || !mediaTab.isConnected || mediaTab.parentElement !== nav) {
+      if (mediaTab) mediaTab.remove();
+      mediaTab = makeTab('sce-media-tab', ICON_MEDIA, 'Media', 'Photos and videos of your private chat with her', openRoomMedia);
+      mediaTab.setAttribute('role', 'button');
+      mediaTab.removeAttribute('aria-selected');
+      watchNav(nav);
+      placeTabs(nav);
+    }
+    const st = SCE.media.state;
+    const n = st.peerId && String(st.peerId) === String(SCE.currentModelId) ? st.items.size : 0;
+    setText(mediaTab.querySelector('.sce-tab-count'), n ? String(n) : '');
+  }
   function placeTabs(nav) {
-    const ours = [incomeTab, recTab].filter(t => t && t.isConnected !== false && t.parentElement === nav || (t && !t.parentElement));
+    const ours = [menuTab, mediaTab, incomeTab, recTab].filter(t => t && (t.parentElement === nav || !t.parentElement));
     if (!ours.length) return;
     const settings = nav.querySelector(':scope > .chat-settings, :scope > [class*="ChatSettings"]');
     // expected: [...site tabs, ...ours, settings?]
     const kids = [...nav.children];
     const siteKids = kids.filter(k => !ours.includes(k) && k !== settings);
     const want = siteKids.concat(ours, settings ? [settings] : []);
-    if (want.length === kids.length && want.every((k, i) => kids[i] === k)) return; // already right
-    for (const t of ours) { if (settings) settings.before(t); else nav.append(t); }
+    if (!(want.length === kids.length && want.every((k, i) => kids[i] === k))) {
+      for (const t of ours) { if (settings) settings.before(t); else nav.append(t); }
+    }
+    fitTabs(nav, ours, settings);
   }
-  function placeTab(nav) { placeTabs(nav); }
+  // On a wide screen the "…" button is pinned to the right end of the bar; our
+  // tabs must end before it. When the labels do not fit, they go and the icons
+  // stay — the site's own tabs are never squeezed.
+  let fitKey = '';
+  function fitTabs(nav, ours, settings) {
+    const nr = nav.getBoundingClientRect();
+    const rail = nr.height > nr.width * 1.5; // the phone rail: icons only anyway
+    const key = [Math.round(nr.width), Math.round(nr.height), ours.length, ours.map(t => t.textContent).join('|'), nav.children.length].join(',');
+    if (key === fitKey) return;
+    fitKey = key;
+    // (a data attribute, not a class: the bar stays the site's own element)
+    delete nav.dataset.sceTabs;
+    delete nav.dataset.sceRail;
+    if (rail) {
+      // the rail is only so tall: where our icons would squeeze the site's,
+      // ours go — the recorder first, then income (both are in the room menu)
+      const theirs = [...nav.children].filter(k => !ours.includes(k) && k.getClientRects().length);
+      nav.dataset.sceRail = 'gone';
+      const before = theirs.map(k => k.getBoundingClientRect().height);
+      const squeezed = () => nav.scrollHeight > nav.clientHeight + 1 ||
+        theirs.some((k, i) => k.getBoundingClientRect().height < before[i] - 0.5);
+      const alreadyOver = nav.scrollHeight > nav.clientHeight + 1;
+      delete nav.dataset.sceRail;
+      if (!alreadyOver) for (const level of ['one', 'none', 'gone']) {
+        if (!squeezed()) break;
+        nav.dataset.sceRail = level;
+      }
+      syncStripMenu();
+      return;
+    }
+    const sr = settings && settings.getClientRects().length ? settings.getBoundingClientRect() : null;
+    const limit = (sr && sr.left > nr.left + nr.width / 2 ? sr.left : nr.right) - 4;
+    const over = () => ours[ours.length - 1].getBoundingClientRect().right > limit;
+    // first the labels go, then the small figures beside the icons
+    if (over()) nav.dataset.sceTabs = 'tight';
+    if (over()) nav.dataset.sceTabs = 'tighter';
+    // still not enough: ours give way (the room menu opens both views)
+    const shown = () => ours.filter(t => t.getClientRects().length);
+    const overAny = () => { const s = shown(); return !!s.length && s[s.length - 1].getBoundingClientRect().right > limit; };
+    if (overAny()) nav.dataset.sceTabs = 'one';
+    if (overAny()) nav.dataset.sceTabs = 'none';
+  }
+  // where the open view starts: under the tab row, or beside the tab rail
+  function navOffsets(nav, wrapper) {
+    const nr = nav.getBoundingClientRect(), wr = wrapper.getBoundingClientRect();
+    const rail = nr.height > nr.width * 1.5;
+    return { t: rail ? 0 : Math.max(0, Math.round(nr.bottom - wr.top)) || 48, l: rail ? Math.max(0, Math.round(nr.right - wr.left)) : 0 };
+  }
+  function applyOffsets(box, nav, wrapper) {
+    const o = navOffsets(nav, wrapper);
+    if (box.style.getPropertyValue('--sce-nav-t') !== o.t + 'px') box.style.setProperty('--sce-nav-t', o.t + 'px');
+    if (box.style.getPropertyValue('--sce-nav-l') !== o.l + 'px') box.style.setProperty('--sce-nav-l', o.l + 'px');
+  }
   function setIncomeOpen(open) {
     incomeOpen = !!open;
     if (incomeOpen && recOpen) setRecOpen(false);
@@ -7352,7 +9809,6 @@
   // ---------- recorder tab in the chat bar ----------
   // The StreaMonitor panel (this room's record / remove, instances, files) as
   // a tab beside Income: the recorder lives inside the site's chat column.
-  let recBox, recBody, recTab, recOpen = false, recKey = '';
   function setRecOpen(open) {
     recOpen = !!open;
     if (recOpen && incomeOpen) setIncomeOpen(false);
@@ -7360,18 +9816,20 @@
     if (recTab) { recTab.classList.toggle('sce-on', recOpen); recTab.setAttribute('aria-selected', String(recOpen)); }
     if (recOpen) { recKey = ''; paintRecTab(); }
   }
+  // any of the site's own tabs closes ours
+  function watchNav(nav) {
+    if (nav.dataset.sceNav) return;
+    nav.dataset.sceNav = '1';
+    nav.addEventListener('click', e => { if (!e.target.closest('.sce-tab')) { setIncomeOpen(false); setRecOpen(false); } });
+  }
   function ensureRecTab() {
     const nav = document.querySelector('.model-chat-nav');
     const wrapper = nav && nav.closest('.model-chat-wrapper');
     if (!nav || !wrapper || !SCE.streamon || !SCE.ui || !SCE.ui.renderRecInto) { if (recBox) { recBox.remove(); recBox = null; } if (recTab) { recTab.remove(); recTab = null; } return; }
     if (!recTab || !recTab.isConnected || recTab.parentElement !== nav) {
-      recTab = el('div', 'model-chat-nav-item sce-rec-tab');
-      recTab.setAttribute('role', 'tab'); recTab.tabIndex = 0;
-      recTab.append(el('span', 'model-chat-nav-item-label', 'Recorder'));
-      recTab.title = 'StreaMonitor: record this room, instances, recordings';
-      recTab.addEventListener('click', e => { e.stopPropagation(); setRecOpen(!recOpen); });
-      recTab.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setRecOpen(!recOpen); } });
-      if (!nav.dataset.sceRecNav) { nav.dataset.sceRecNav = '1'; nav.addEventListener('click', e => { if (!e.target.closest('.sce-rec-tab, .sce-income-tab')) setRecOpen(false); }); }
+      if (recTab) recTab.remove();
+      recTab = makeTab('sce-rec-tab', ICON_REC, 'Recorder', 'StreaMonitor: record this room, instances, recordings', () => setRecOpen(!recOpen));
+      watchNav(nav);
     }
     placeTabs(nav); // Income, then Recorder, then the site's "…"
     if (!recBox || !recBox.isConnected) {
@@ -7382,22 +9840,23 @@
       recKey = '';
     }
     if (recBox.parentElement !== wrapper) wrapper.append(recBox);
-    if (incomeBox) { recBox.style.setProperty('--sce-nav', incomeBox.style.getPropertyValue('--sce-nav')); recBox.style.setProperty('--sce-bg', incomeBox.style.getPropertyValue('--sce-bg')); }
+    applyOffsets(recBox, nav, wrapper);
+    if (incomeBox) recBox.style.setProperty('--sce-bg', incomeBox.style.getPropertyValue('--sce-bg'));
     setRecOpen(recOpen);
     paintRecTab();
   }
   function paintRecTab() {
     if (!recBox || !recTab) return;
-    const S = SCE.streamon, model = SCE.modelNames[SCE.currentModelId] || '';
-    const e = model ? S.entries(model) : {};
-    const rec = (e.SC && e.SC.recording) || (e.SCVR && e.SCVR.recording);
-    const label = recTab.querySelector('.model-chat-nav-item-label');
-    label.textContent = rec ? '● Recording' : (e.SC || e.SCVR) ? 'Recorder · added' : 'Recorder';
-    label.classList.toggle('sce-rec-live', !!rec);
+    const S = SCE.streamon, r = recState(), model = r.model;
+    setText(recTab.querySelector('.sce-tab-count'), r.rec ? 'REC' : r.any ? 'added' : '');
+    recTab.classList.toggle('sce-rec-live', r.rec);
+    const title = r.rec ? 'StreaMonitor is recording this room' : r.any ? 'On the recorder, not recording right now' : 'StreaMonitor: record this room, instances, recordings';
+    if (recTab.title !== title) recTab.title = title;
+    if (recTab.parentElement) placeTabs(recTab.parentElement); // the words changed: measure again
     if (!recOpen) return;
     // the panel re-renders only when something in it changed
     const key = JSON.stringify([model, S.active, S.busy, S.note, S.scanning, (S.models || []).map(m => [m.username, m.siteSlug, m.status, m.running, m.recording]),
-      S.instances.map(i => [i.base, !!i.token, i.alive]), S.files && [S.files.folder, (S.files.folders || []).length, (S.files.jobs || []).map(j => j.state)]]);
+      S.instances.map(i => [i.base, !!i.token, i.alive, i.auth, i.authError]), S.files && [S.files.folder, (S.files.folders || []).length, (S.files.jobs || []).map(j => j.state)]]);
     if (key === recKey) return;
     recKey = key;
     const typing = recBody.contains(document.activeElement) && /INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName);
@@ -7405,72 +9864,91 @@
     SCE.ui.renderRecInto(recBody);
   }
 
-  // ---------- REC badge on the site's own model cards ----------
+  // ---------- REC / DRM tags on the site's own model cards ----------
   // Listing cards ([data-testid="model-list-item"] with the link to /username)
-  // get a small REC tag when the model is on the recorder: red while recording.
+  // get a small REC tag when the model is on the recorder (red while it is
+  // recording), and a lock when her stream was seen under DRM. The tag is one
+  // more badge in the row where the site keeps its own (phone, toy, VR), so it
+  // never lands on one of them; only a card without that row gets it in a corner.
+  const CARD = '[data-testid="model-list-item"], .model-list-item, [class*="ModelListPrimitives__itemRoot"]';
+  function cardLink(card) {
+    const a = card.querySelector('a[href^="/"]');
+    const m = a && /^\/([A-Za-z0-9_-]{3,})\/?$/.exec(a.getAttribute('href') || '');
+    return m ? { a, name: m[1] } : null;
+  }
+  function badgeRow(host) {
+    let row = host.querySelector('[class*="ModelListItemBadge"]:not(.sce-badge)');
+    while (row && row.parentElement && row.parentElement !== host) row = row.parentElement;
+    return row && row.parentElement === host ? row : null;
+  }
+  function placeBadge(host, badge, right) {
+    const row = badgeRow(host);
+    if (row) {
+      badge.classList.remove('sce-badge--float');
+      // the site's right-hand group ("new", …) stays last
+      const tail = [...row.children].reverse().find(k => k.tagName === 'DIV' && !k.classList.contains('sce-badge'));
+      if (tail) { if (badge.nextElementSibling !== tail || badge.parentElement !== row) tail.before(badge); }
+      else if (badge.parentElement !== row) row.append(badge);
+    } else {
+      badge.classList.add('sce-badge--float');
+      host.dataset.sceHost = '1';
+      if (badge.parentElement !== host) host.append(badge);
+    }
+    void right;
+  }
   function paintRecBadges() {
     const S = SCE.streamon;
-    if (!S || !S.models || !S.models.length) return; // nothing on the recorder: no cards to mark
-    for (const card of document.querySelectorAll('[data-testid="model-list-item"], .model-list-item')) {
-      const a = card.querySelector('a[href^="/"]');
-      const m = a && /^\/([A-Za-z0-9_-]{3,})\/?$/.exec(a.getAttribute('href') || '');
-      let badge = card.querySelector(':scope > .sce-rec-badge, .sce-rec-host > .sce-rec-badge');
-      if (!m) { if (badge) badge.remove(); continue; }
-      const e = S.entries(m[1]);
-      const any = e.SC || e.SCVR;
-      if (!any) { if (badge) badge.remove(); continue; }
+    const none = !S || !S.models || !S.models.length; // nothing on the recorder: no cards to mark
+    if (none && !document.querySelector('.sce-rec-badge')) return;
+    for (const card of document.querySelectorAll(CARD)) {
+      const link = cardLink(card);
+      let badge = card.querySelector('.sce-rec-badge');
+      const e = link && !none ? S.entries(link.name) : {};
+      if (!(e.SC || e.SCVR)) { if (badge) badge.remove(); continue; }
       const live = !!((e.SC && e.SC.recording) || (e.SCVR && e.SCVR.recording));
-      const host = a.parentElement || card;
-      if (!badge) { badge = el('span', 'sce-rec-badge'); host.classList.add('sce-rec-host'); host.append(badge); }
-      const text = live ? '● REC' : 'REC';
-      if (badge.textContent !== text) badge.textContent = text;
+      const host = link.a.parentElement || card;
+      if (!badge) badge = el('span', 'sce-badge sce-rec-badge', 'REC');
+      placeBadge(host, badge);
       badge.classList.toggle('on', live);
-      badge.title = live ? 'Recording on StreaMonitor now' : 'On the recorder, waiting for her stream';
+      const title = live ? 'Recording on StreaMonitor now' : 'On the recorder, waiting for her stream';
+      if (badge.title !== title) badge.title = title;
     }
   }
-  // ---------- DRM lock on the site's own model cards ----------
-  // A lock on the cards of models whose stream we have seen come in under DRM.
   // The listings carry no DRM flag, so this marks only what was actually seen
   // while watching, never a guess.
   function paintDrmBadges() {
     const seen = SCE.drmSeen;
-    if (!seen || !seen.size) return;
-    for (const card of document.querySelectorAll('[data-testid="model-list-item"], .model-list-item')) {
-      const a = card.querySelector('a[href^="/"]');
-      const m = a && /^\/([A-Za-z0-9_-]{3,})\/?$/.exec(a.getAttribute('href') || '');
-      const host = (a && a.parentElement) || card;
-      let badge = host.querySelector(':scope > .sce-drm-badge');
-      if (!(m && seen.has(m[1].toLowerCase()))) { if (badge) badge.remove(); continue; }
+    if ((!seen || !seen.size) && !document.querySelector('.sce-drm-badge')) return;
+    for (const card of document.querySelectorAll(CARD)) {
+      const link = cardLink(card);
+      let badge = card.querySelector('.sce-drm-badge');
+      if (!(link && seen && seen.has(link.name.toLowerCase()))) { if (badge) badge.remove(); continue; }
+      const host = link.a.parentElement || card;
       if (!badge) {
-        badge = el('span', 'sce-drm-badge', '🔒 DRM');
+        badge = el('span', 'sce-badge sce-drm-badge');
+        badge.innerHTML = ICON_LOCK; // static markup defined above: a 20px square, like the site's own icon badges
+        badge.setAttribute('aria-label', 'DRM');
         badge.title = 'Seen streaming under DRM: the site plays it, but it cannot be recorded, captured or opened in our own players';
-        host.classList.add('sce-rec-host');
-        host.append(badge);
       }
+      placeBadge(host, badge, true);
     }
   }
+
+  // ---------- income tab ----------
+  // The performer's money picture as a tab of the chat: tips → payout → her
+  // cut, where your money goes, tip menu and rates.
   function ensureIncome() {
-    // An "Income" tab in the site's own chat tab bar (Public · Private · users),
-    // whose content takes the chat area while it is open, exactly like the
-    // site's tabs. Any site tab click closes it again.
     const nav = document.querySelector('.model-chat-nav');
     const wrapper = nav && nav.closest('.model-chat-wrapper');
     const id = SCE.currentModelId;
     if (!nav || !wrapper || !id || !SCE.performer) { if (incomeBox) { incomeBox.remove(); incomeBox = null; } if (incomeTab) { incomeTab.remove(); incomeTab = null; } return; }
-    if (incomeTab && incomeTab.isConnected && incomeTab.parentElement === nav) placeTabs(nav); // the site re-renders its tabs: stay in front of "…"
     if (!incomeTab || !incomeTab.isConnected || incomeTab.parentElement !== nav) {
-      incomeTab = el('div', 'model-chat-nav-item sce-income-tab');
-      incomeTab.setAttribute('role', 'tab'); incomeTab.tabIndex = 0;
-      incomeTab.append(el('span', 'model-chat-nav-item-label', 'Income'));
-      incomeTab.title = 'Her income while you watched: payout and what she keeps';
-      incomeTab.addEventListener('click', e => { e.stopPropagation(); setIncomeOpen(!incomeOpen); });
-      incomeTab.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setIncomeOpen(!incomeOpen); } });
-      placeTabs(nav); // before the site's "…" settings button, never over it
-      if (!nav.dataset.sceIncomeNav) {
-        nav.dataset.sceIncomeNav = '1';
-        nav.addEventListener('click', e => { if (!e.target.closest('.sce-income-tab')) setIncomeOpen(false); });
-      }
+      if (incomeTab) incomeTab.remove();
+      incomeTab = makeTab('sce-income-tab', ICON_INCOME, 'Income', 'Her income while you watched: payout and what she keeps', () => setIncomeOpen(!incomeOpen));
+      watchNav(nav);
+      incomeKey = '';
     }
+    placeTabs(nav); // the site re-renders its tabs: stay in front of "…", never over it
     if (!incomeBox || !incomeBox.isConnected) {
       incomeBox = el('section', 'sce-income sce-incometab');
       incomeBox.setAttribute('role', 'tabpanel'); incomeBox.setAttribute('aria-label', 'Performer income');
@@ -7479,15 +9957,14 @@
       incomeKey = '';
     }
     if (incomeBox.parentElement !== wrapper) wrapper.append(incomeBox);
-    const navH = Math.round(nav.getBoundingClientRect().height) || 44;
-    if (incomeBox.style.getPropertyValue('--sce-nav') !== navH + 'px') incomeBox.style.setProperty('--sce-nav', navH + 'px');
+    applyOffsets(incomeBox, nav, wrapper);
     // opaque, in the chat's own colour: the panel must hide the chat under it
     let bg = '';
     for (let n = wrapper; n && n !== document.documentElement && !bg; n = n.parentElement) {
       const c = getComputedStyle(n).backgroundColor;
       if (c && c !== 'transparent' && !/rgba\(\d+, \d+, \d+, 0\)/.test(c)) bg = c;
     }
-    bg = bg || '#1b1b1f';
+    bg = bg || '#262626';
     if (incomeBox.style.getPropertyValue('--sce-bg') !== bg) incomeBox.style.setProperty('--sce-bg', bg);
     setIncomeOpen(incomeOpen);
     if (!incomeInfo || incomeInfo.modelId !== String(id)) {
@@ -7502,50 +9979,47 @@
     if (!incomeBox || !incomeInfo) return;
     const m = SCE.counter.models[incomeInfo.modelId];
     const sh = SCE.share(incomeInfo.modelId);
-    const key = JSON.stringify([incomeInfo.loaded, incomeInfo.name, m && [m.room, m.mine, m.count, Object.keys(m.tippers).length], sh, SCE.settings.showShares,
+    const key = JSON.stringify([incomeInfo.loaded, incomeInfo.name, m && [m.room, m.mine, m.count, Object.keys(m.tippers).length, m.since, m.awaySec, m.showSec], sh, SCE.settings.showShares,
       SCE.settings.tokenUsd, SCE.settings.tokenCostUsd, SCE.room.tipMenu && SCE.room.tipMenu.length, SCE.room.rates, SCE.room.privates, SCE.room.modelId]);
     if (key === incomeKey) return;
     incomeKey = key;
     if (SCE.room.modelId === incomeInfo.modelId && SCE.room.tipMenu && SCE.room.tipMenu.length && !incomeInfo.menu.length) incomeInfo.menu = SCE.room.tipMenu.slice();
     if (incomeTab) {
-      const label = incomeTab.querySelector('.model-chat-nav-item-label');
-      label.textContent = m && m.room ? `Income · ${SCE.fmt.kept(m.room, incomeInfo.modelId)}` : 'Income';
+      // what she kept of the room's tips rides on the tab, as the site's own
+      // viewer count does on its users tab
+      setText(incomeTab.querySelector('.sce-tab-count'), m && m.room ? SCE.fmt.kept(m.room, incomeInfo.modelId) : '');
+      if (incomeTab.parentElement) placeTabs(incomeTab.parentElement); // the figure changed: measure again
     }
     SCE.performer.render(incomeBody, incomeInfo, { side: true });
   }
 
   // ---------- DM header: media gallery ----------
-  // Two places show a conversation: the standalone messenger (its own header)
-  // and the room's "Private" tab (the Public / Private tab bar).
+  // The standalone messenger has its own header, and "Media" is a button in
+  // it. In a room the same gallery is an entry of the room menu, so nothing is
+  // squeezed into the "Private" tab.
   let mediaBtns = [];
   function ensureMessenger(full) {
     // nothing moved and the button is where it belongs: no need to look again
     if (!full && mediaBtns.length && mediaBtns.every(b => b.isConnected) === !!SCE.media.state.peerId) return;
-    // in the room, sit inside the "Private" tab label so it flows with the tab bar
-    const privateTab = [...document.querySelectorAll('.model-chat-nav-item-wrapper')]
-      .find(w => /^\s*(private|privato|privé|privado)\b/i.test(w.textContent));
-    const hosts = [
-      ...document.querySelectorAll('.messenger-chat-header'),
-      ...(privateTab ? [privateTab] : []),
-    ];
-    for (const stray of document.querySelectorAll('.model-chat-nav > .sce-media')) stray.remove();
+    for (const stray of document.querySelectorAll('.model-chat-nav .sce-media')) stray.remove();
     const known = !!SCE.media.state.peerId;
-    for (const host of hosts) {
+    for (const host of document.querySelectorAll('.messenger-chat-header')) {
       let b = host.querySelector(':scope > .sce-media');
       if (!known) { if (b) b.remove(); continue; }
       if (b) continue;
-      b = button('sce-btn sce-sm sce-media', 'Media', () => SCE.ui.openGallery(), 'Photos and videos of this conversation');
+      b = button('sce-btn sce-media', '', () => SCE.ui.openGallery(), 'Photos and videos of this conversation');
+      b.innerHTML = ICON_MEDIA; // static markup defined above
+      b.append(el('span', '', 'Media'));
+      b.setAttribute('aria-label', 'Photos and videos of this conversation');
       host.append(b);
     }
     mediaBtns = [...document.querySelectorAll('.sce-media')];
     paintMessenger();
   }
-  // Which conversation is this button sitting in? In the room it is the model
-  // whose room you are in; in a messenger window it is whoever that window is
-  // for. The count only belongs on the button when the loaded conversation is
-  // that one — otherwise it is somebody else's number.
+  // Which conversation is this button sitting in? In a messenger window it is
+  // whoever that window is for. The count only belongs on the button when the
+  // loaded conversation is that one — otherwise it is somebody else's number.
   function hostPeer(b) {
-    if (b.closest('.model-chat-nav, .model-chat-nav-item-wrapper')) return SCE.currentModelId ? String(SCE.currentModelId) : null;
     const head = b.closest('.messenger-chat-header');
     if (!head) return '*';
     // a messenger window shows the conversation the site has loaded, so its
@@ -7573,6 +10047,7 @@
       s.textContent = String(n);
       b.title = 'Photos and videos of this conversation';
     }
+    if (menu) renderMenu();
   }
 
   // ---------- room users tab: full audience breakdown ----------
@@ -7637,163 +10112,20 @@
   }
 
   // ---------- room chat: repeated-message filter ----------
-  let spamBtns = [];
-  function ensureChat(full) {
-    // the switch is still in the chat composer: skip the scan
-    if (!full && spamBtns.length && spamBtns.every(b => b.isConnected)) return;
-    const hosts = document.querySelectorAll('.model-chat-controls__chat-settings, .model-chat-controls');
-    const seen = new Set();
-    for (const host of hosts) {
-      // prefer the settings slot; skip the outer container when the slot exists inside it
-      if (host.classList.contains('model-chat-controls') && host.querySelector('.model-chat-controls__chat-settings')) continue;
-      // the filter is for the public room chat, not the private conversation composer
-      if (host.closest('.messenger-chat, .model-chat-private, [class*="private"]')) continue;
-      const input = host.querySelector('textarea, input[type="text"], [contenteditable]');
-      if (input && /private|privat/i.test(input.getAttribute('placeholder') || '')) continue;
-      seen.add(host);
-      if (host.querySelector(':scope > .sce-spam')) continue;
-      const b = button('sce-btn sce-sm sce-spam', '', () => SCE.setSetting('spamFilter', !SCE.settings.spamFilter),
-        'Hide messages that are pasted over and over');
-      b.append(el('span', 'sce-led'), el('span', 'sce-spam-label'));
-      b.setAttribute('role', 'switch');
-      host.append(b);
-    }
-    spamBtns = [...document.querySelectorAll('.sce-spam')];
-    paintChat();
+  // The switch is an entry of the room menu (and of the panel); the composer
+  // keeps all of its width for the site's own controls. A switch left there by
+  // an earlier build is taken out.
+  function ensureChat() {
+    for (const old of document.querySelectorAll('.model-chat-controls .sce-spam, .model-chat-controls__chat-settings .sce-spam')) old.remove();
   }
-  function paintChat() {
-    const on = !!SCE.settings.spamFilter;
-    const n = SCE.spamHidden || 0;
-    for (const b of spamBtns) {
-      b.classList.toggle('sce-on', on);
-      b.setAttribute('aria-checked', String(on));
-      b.querySelector('.sce-spam-label').textContent = on ? (n ? `Repeats hidden · ${n}` : 'Repeats hidden') : 'Repeats shown';
-    }
-  }
+  function paintChat() { if (menu) renderMenu(); }
 
-  // ---------- player: health pill, stats, controls ----------
-  let hud = null, hudFor = null, pill, pillDot, pillText, statsBox, speedBtn;
-
-  function buildHud() {
-    const V = SCE.video;
-    const h = el('div', 'sce-hud');
-    pill = button('sce-pill', '', () => { V.expanded = !V.expanded; h.classList.toggle('sce-open', V.expanded); }, 'Stream details');
-    pillDot = el('span', 'sce-dot sce-idle');
-    pillText = el('span');
-    pill.append(pillDot, pillText);
-    pill.setAttribute('aria-live', 'polite');
-
-    const tools = el('div', 'sce-tools');
-    speedBtn = button('', '1×', () => V.cycleSpeed(), 'Playback speed');
-    tools.append(
-      button('', 'Go live', () => V.toLive(), 'Jump to the newest moment of the stream'),
-      speedBtn,
-      button('', 'Pop out', () => V.pip(), 'Picture-in-picture'),
-      button('', 'Screenshot', () => V.shot(), 'Save the current frame'),
-      button('', 'Adjust', () => h.classList.toggle('sce-adjusting'), 'Brightness, contrast, colour'));
-
-    statsBox = el('div', 'sce-stats');
-
-    const adjust = el('div', 'sce-adjust');
-    const f = Object.assign({ b: 100, c: 100, s: 100 }, SCE.settings.videoFilter);
-    const sliders = {};
-    for (const [key, label] of [['b', 'Brightness'], ['c', 'Contrast'], ['s', 'Colour']]) {
-      const row = el('label', '', label);
-      const input = el('input');
-      input.type = 'range'; input.min = '50'; input.max = '200'; input.step = '5'; input.value = String(f[key]);
-      input.addEventListener('input', () => {
-        f[key] = Number(input.value);
-        SCE.settings.videoFilter = Object.assign({}, f);
-        V.applyFilter();
-      });
-      input.addEventListener('change', () => SCE.setSetting('videoFilter', Object.assign({}, f)));
-      sliders[key] = input;
-      row.append(input);
-      adjust.append(row);
-    }
-    adjust.append(button('', 'Reset', () => {
-      for (const k of ['b', 'c', 's']) { f[k] = 100; sliders[k].value = '100'; }
-      SCE.setSetting('videoFilter', { b: 100, c: 100, s: 100 });
-    }));
-
-    h.append(pill, tools, statsBox, adjust);
-    // keep clicks on our controls from reaching the player underneath
-    for (const type of ['mousedown', 'mouseup', 'dblclick', 'pointerdown']) h.addEventListener(type, e => e.stopPropagation());
-    return h;
-  }
-
-  function hostFor(v) {
-    // the nearest positioned ancestor that is about the size of the video
-    const vr = v.getBoundingClientRect();
-    let p = v.parentElement;
-    for (let i = 0; p && i < 4; i++, p = p.parentElement) {
-      const pr = p.getBoundingClientRect();
-      const similar = Math.abs(pr.width - vr.width) < vr.width * 0.5;
-      if (getComputedStyle(p).position !== 'static' && similar) return p;
-    }
-    // nothing positioned nearby: make the direct parent the anchor
-    const parent = v.parentElement;
-    if (parent && getComputedStyle(parent).position === 'static') parent.style.position = 'relative';
-    return parent;
-  }
-
+  // ---------- player: stream health and tools ----------
+  // Nothing of ours is laid over the picture: the health dot and the short
+  // status are on the room button, the details and the tools in its menu.
   function paintHud() {
-    const V = SCE.video;
-    const v = V && V.el, st = V && V.stats;
-    if (!v || !st || !SCE.settings.videoHud) {
-      if (hud) { hud.remove(); hud = null; hudFor = null; }
-      return;
-    }
-    // the stream details belong with the other things we add to the player,
-    // in its own control row; only without one do they sit on the picture
-    const row = SCE.player && SCE.player.row && SCE.player.row();
-    const host = (row && row.isConnected) ? row : hostFor(v);
-    if (!host) return;
-    if (!hud || hudFor !== v || hud.parentElement !== host) {
-      if (hud) hud.remove();
-      hud = buildHud(); hudFor = v;
-      hud.classList.toggle('sce-open', V.expanded);
-      if (host === row) host.insertBefore(hud, host.firstChild); else host.append(hud);
-    }
-    pillDot.className = 'sce-dot sce-' + st.tone;
-    const res = st.height ? `${st.height}p` : '';
-    const drm = SCE.room && SCE.room.drm && SCE.room.drm.on ? SCE.room.drm : null;
-    pillText.textContent = [st.state, res, st.fps ? `${st.fps} fps` : '', drm ? '🔒 DRM' : ''].filter(Boolean).join(' · ');
-    hud.classList.toggle('sce-alert', st.tone === 'bad' || st.tone === 'warn');
-    hud.classList.toggle('sce-drm', !!drm);
-    const tip = drm ? `This stream is DRM-protected${drm.keySystem ? ' (' + drm.keySystem + ')' : ''}. The site plays it, but it cannot be recorded, captured or opened in our own VR player.` : 'Stream details';
-    if (pill.title !== tip) pill.title = tip;
-    speedBtn.textContent = `${st.rate}×`;
-
-    if (V.expanded) {
-      const rows = [
-        ['Status', st.state],
-        ['Resolution', st.width ? `${st.width}×${st.height}` : '–'],
-        ['Frame rate', st.fps ? `${st.fps} fps` : '–'],
-        ['Dropped frames', st.frames ? `${st.dropped} of ${st.frames}` : '–'],
-        ['Buffer ahead', `${st.buffer.toFixed(1)} s`],
-        ['Behind live', `${st.behind.toFixed(1)} s`],
-        ['Incoming', st.kbps ? `${st.kbps >= 1000 ? (st.kbps / 1000).toFixed(1) + ' Mbit/s' : st.kbps + ' kbit/s'}` : (st.segments ? 'receiving' : '–')],
-        ['Last data', st.sinceData < 1.5 ? 'now' : `${st.sinceData.toFixed(0)} s ago`],
-        ['Speed', `${st.rate}×`],
-      ];
-      // Age, when the room gave us one. An exact year if the server has it, the
-      // band's range (e.g. 22–29) when it only tags a band, both when it has
-      // both. Shown only when there is something real to show.
-      if (drm) rows.push(['Protection', 'DRM' + (drm.keySystem ? ` · ${drm.keySystem}` : '') + (drm.via ? ` (${drm.via})` : '')]);
-      const a = SCE.room && SCE.room.age;
-      if (a && (a.exact || a.lo)) {
-        const range = a.lo ? `${a.lo}–${a.hi}` : '';
-        const txt = a.exact ? (range ? `${a.exact} (${range})` : `${a.exact}`) : range;
-        rows.push(['Age', txt + (a.exact ? '' : ' · band')]);
-      }
-      statsBox.textContent = '';
-      for (const [k, val] of rows) {
-        const row = el('div');
-        row.append(el('span', '', k), el('span', '', val));
-        statsBox.append(row);
-      }
-    }
+    paintRoom();
+    if (menu) renderMenu();
   }
 
   // ---------- header / player balance in dollars ----------
@@ -7893,10 +10225,22 @@
         out = SCE.fmt.withCut(a, SCE.currentModelId);
         if (sh) title += ` · payout ${SCE.fmt.dollars(a)} · ${sh.name || 'she'} keeps ${sh.pct}% = ${SCE.fmt.cut(a, SCE.currentModelId)}`;
       }
+      // The private button sits in the room bar, which has no width to spare
+      // on a phone: where the longer "price → her cut" would push the site's
+      // buttons out of the bar, the price alone is shown.
+      const inBar = !m[3] && out !== SCE.fmt.usd(a) && node.closest('.view-cam-controls-wrapper');
+      if (inBar && node.dataset.sceShort === String(inBar.clientWidth)) out = SCE.fmt.usd(a);
       if (node.dataset.sceBare != null && t.nodeValue === out) continue;
       node.dataset.sceBare = orig;
       node.title = title;
       t.nodeValue = out;
+      if (inBar && out !== SCE.fmt.usd(a)) {
+        const wr = inBar.getBoundingClientRect();
+        const spills = inBar.scrollWidth > inBar.clientWidth + 1 ||
+          [...inBar.querySelectorAll('button')].some(k => k.getClientRects().length && k.getBoundingClientRect().right > wr.right + 1);
+        if (spills) { node.dataset.sceShort = String(inBar.clientWidth); t.nodeValue = SCE.fmt.usd(a); }
+        else delete node.dataset.sceShort;
+      }
     }
   }
 
@@ -7915,7 +10259,12 @@
     // hash and get renamed, so each one is matched by the component name as
     // well as the older class it used to have.
     const card = (...names) => names.flatMap(n => [`.messages .message:has([class*="${n}"])`, `.messages [class*="${n}"]`]);
-    if (s.hideChatAppCards) sel.push(...card('ActionMessage'), '.messages .message.m-bg-action');
+    // (her tip-menu rows come in the same "action" wrapper as the app cards:
+    // they have a setting of their own, so they are left out of this one)
+    const menuRow = ':not([class*="menu-announce"]):not(:has([class*="PublicMenuAnnouncementMessage"]))';
+    if (s.hideChatAppCards) sel.push(`.messages .message:has([class*="ActionMessage"])${menuRow}`,
+      `.messages [class*="ActionMessage"]${menuRow}`, `.messages .message.m-bg-action${menuRow}`);
+    if (s.hideChatMenuAnnounce) sel.push('.messages .message[class*="menu-announce"]');
     if (s.hideChatToyLines) sel.push(...card('lovense-tip-message', 'LovenseMessage'),
       '.messages .message:has(.toy-message)', '.messages .message:has(.lovense-toy-message-text)');
     if (s.hideChatGoalCards) sel.push(...card('GoalUpdatedMessage'), '.messages .message.m-bg-goal-v2');
@@ -7999,21 +10348,23 @@
     const batch = roots.size ? [...roots].filter(n => n.isConnected) : null;
     roots = new Set();
     try {
+      if (full) probeTheme();
       I.anchored = ensureHeader();
       ensureFind();
-      ensureRec();
-      ensureStats();
+      ensureRoom();
+      ensureMenuTab();
       ensureIncome();
       ensureRecTab();
+      ensureMediaTab();
       ensureMessenger(full);
       ensureCleaner();
-      ensurePrivate();
       // these two walk the message lists, so they run on the slow pass or when
       // something new actually arrived
       if (full || (batch && batch.length) || rowsDirty) { hideMassNodes(); hideEmptyDays(); hideMassRows(); translateSoon(); }
-      ensureChat(full);
+      if (full) ensureChat();
       ensureAudience();
       if (SCE.player) SCE.player.tick();
+      if (menu) renderMenu();
       if (full) {
         paintRecBadges();
         paintDrmBadges();
@@ -8025,7 +10376,6 @@
         convertBalances(batch);
         convertBare(batch);
         // a listing that just loaded more cards needs its recorder marks
-        const CARD = '[data-testid="model-list-item"], .model-list-item';
         if (batch.some(n => n.matches(CARD) || n.querySelector(CARD))) { paintRecBadges(); paintDrmBadges(); }
       }
     } catch (e) { console.error('[SCE]', e); }
@@ -8055,11 +10405,15 @@
     I.sweepSoon();
   }
 
+  // the room menu, for the panel and the keyboard
+  I.menu = { toggle: () => toggleMenu(), close: () => closeMenu(), isOpen: () => !!menu };
+
   I.start = () => {
     const style = el('style');
     style.id = 'sce-inline-css';
-    style.textContent = CSS + (SCE.performer ? SCE.performer.CSS + SCE.performer.LIGHT_CSS : '');
+    style.textContent = CSS + (SCE.performer ? SCE.performer.CSS + SCE.performer.LIGHT_CSS : '') + CSS_AFTER;
     document.documentElement.append(style);
+    probeTheme();
     applyBlur();
     applyAppCss();
     if (SCE.player) SCE.player.start();
@@ -8069,6 +10423,8 @@
     document.addEventListener('pointerover', onPeekOver, { passive: true });
     document.addEventListener('pointerout', onPeekOut, { passive: true });
     document.addEventListener('visibilitychange', () => { if (document.hidden) peekStop(); });
+    // a turned phone or a resized window changes which way the tab bar runs
+    window.addEventListener('resize', () => { fitKey = ''; I.sweepSoon(); });
     // childList only: text changes are the chat scrolling by, and nothing we
     // attach depends on them (the money converter has its own observer)
     new MutationObserver(onDomMutations).observe(document.body, { childList: true, subtree: true });
@@ -8079,22 +10435,23 @@
     SCE.on('counter', () => convertBalances(null));
     SCE.on('model', paintStats);
     SCE.on('show', paintStats);
-    SCE.on('show', () => { ensurePrivate(); paintPrivate(); });
+    SCE.on('show', () => { if (menu) renderMenu(); });
     SCE.on('counter', paintIncome);
     SCE.on('show', () => { if (incomeOpen) { incomeKey = ''; paintIncome(); } });
     SCE.on('room', paintIncome);
     SCE.on('model', ensureIncome);
     SCE.on('settings', paintIncome);
     SCE.on('spam', paintChat);
-    SCE.on('media', () => { ensureMessenger(true); paintMessenger(); });
-    SCE.on('room', () => { audienceKey = ''; ensureAudience(); });
-    SCE.on('streamon', paintRec);
-    SCE.on('model', paintRec);
+    SCE.on('media', () => { ensureMessenger(true); paintMessenger(); ensureMediaTab(); });
+    SCE.on('room', () => { audienceKey = ''; ensureAudience(); paintRoom(); if (menu) renderMenu(); });
+    SCE.on('streamon', () => { paintRoom(); if (menu) renderMenu(); });
+    SCE.on('model', () => { paintRoom(); if (menu) renderMenu(); });
     SCE.on('streamon', () => { paintRecTab(); paintRecBadges(); });
     SCE.on('drmSeen', () => paintDrmBadges());
     SCE.on('model', () => { recKey = ''; paintRecTab(); });
     SCE.on('counter', () => { audienceKey = ''; paintAudience(); });
     SCE.on('video', paintHud);
+    SCE.on('player', () => { if (menu) renderMenu(); });
     SCE.on('settings', () => { applyBlur(); applyAppCss(); paintHeader(); paintStats(); paintChat(); convertBalances(null); convertBare(null); paintHud();
       applyMassCss(); if (SCE.settings.hideMassInThread) { hideMassNodes(); hideEmptyDays(); } else restoreMassNodes();
       if (SCE.settings.translate) translateSoon(); else clearTranslations();
@@ -8154,10 +10511,51 @@
   }
 
   // ---------- giveaway (lottery) ----------
+  // This tab enters and claims from the page itself. The extension's background
+  // does the same on its alarm when no tab is around; both stamp their attempts
+  // in the shared record (`lottery` in storage), so neither repeats the other.
+  const LOT_MAX_ENTER = 6, LOT_MAX_CLAIM = 8; // the same limits as background.js
+  const lotTab = Math.random().toString(36).slice(2, 10);
+  // the background keeps the status log the Giveaway tab shows, and owns the browser notifications
+  const toBg = msg => { try { const p = SCE.ext.runtime.sendMessage(msg); if (p && p.catch) p.catch(() => {}); } catch (e) {} };
+  const lotLog = (text, bad) => toBg({ type: 'lotteryLog', text, bad: !!bad });
+
+  // Giveaway toasts wait until the panel is mounted and the tab is being looked
+  // at: a toast shown in a background tab is gone before anyone sees it.
+  const lotToasts = [];
+  function flushLotToasts() {
+    if (document.visibilityState !== 'visible') return;
+    while (lotToasts.length) {
+      const t = lotToasts[0];
+      if (Date.now() - t.at > 15 * 60e3) { lotToasts.shift(); continue; }
+      if (!SCE.toast || !SCE.toast(t.text, t.kind)) { setTimeout(flushLotToasts, 1500); return; } // not mounted yet
+      lotToasts.shift();
+    }
+  }
+  function lotToast(text, kind) { lotToasts.push({ text, kind, at: Date.now() }); flushLotToasts(); }
+  document.addEventListener('visibilitychange', flushLotToasts);
+
+  // Something happened to a giveaway: say it here and in every other open tab.
+  const lotSaid = new Set();
+  function announce(id, kind, text, tone) {
+    lotSaid.add(`${id}:${kind}`);
+    lotToast(text, tone);
+    SCE.storage.set('lotteryEvent', { at: Date.now(), id: String(id), kind, text, tone: tone || '', from: lotTab });
+  }
+  // …and hear it from the background or another tab
+  function onLotteryEvent(ev) {
+    if (!ev || ev.from === lotTab || !ev.text || Date.now() - (ev.at || 0) > 15 * 60e3) return;
+    const key = `${ev.id}:${ev.kind}`;
+    if (lotSaid.has(key)) return;
+    lotSaid.add(key);
+    lotToast(ev.text, ev.tone);
+  }
+
   const L = (SCE.lottery = {
     cur: null,        // { id, applyEndedAt, claimEndedAt, status, winnerIds }
     entered: null,    // true / false / null (unknown)
-    store: {},        // id -> { id, t, entered, enterTried, won, claimTries, claimed }
+    store: {},        // id -> { id, t, entered, enterTried, enterTries, enterAt, enterErr, won, claimTries, claimAt, claimErr, claimed, by }
+    manual: false,    // the last enter / claim was asked for by hand
     rec() {
       const id = L.cur && String(L.cur.id);
       return (id && L.store[id]) || { claimTries: 0 };
@@ -8178,21 +10576,25 @@
     poll() { SCE.toPage('lotteryPoll', null); },
     async enter(manual) {
       if (!L.cur) return;
-      await L.patch({ enterTried: true });
-      SCE.toPage('lotteryEnter', { lotteryId: L.cur.id });
+      const id = L.cur.id;
+      L.manual = !!manual;
+      await L.patch({ enterTried: true, enterTries: (L.rec().enterTries || 0) + 1, enterAt: Date.now() }, id);
+      SCE.toPage('lotteryEnter', { lotteryId: id });
       if (manual) SCE.toast('Entering the giveaway…');
     },
     async claim(manual) {
       if (!L.cur) return;
+      const id = L.cur.id;
+      L.manual = !!manual;
       const tries = (L.rec().claimTries || 0) + 1;
-      await L.patch({ claimTries: tries, won: true });
-      SCE.toPage('lotteryClaim', { lotteryId: L.cur.id });
+      await L.patch({ claimTries: tries, claimAt: Date.now(), won: true }, id);
+      SCE.toPage('lotteryClaim', { lotteryId: id });
       if (manual) SCE.toast('Claiming the prize…');
     },
-    // read-modify-write the record of the current giveaway
-    async patch(fields) {
-      if (!L.cur) return;
-      const id = String(L.cur.id);
+    // read-modify-write the record of a giveaway (the current one unless told)
+    async patch(fields, forId) {
+      if (forId == null && !L.cur) return;
+      const id = String(forId != null ? forId : L.cur.id);
       const store = (await SCE.storage.get('lottery')) || {};
       store[id] = Object.assign({ id, t: Date.now(), claimTries: 0 }, store[id], fields);
       const ids = Object.keys(store).sort((a, b) => Number(b) - Number(a));
@@ -8213,24 +10615,36 @@
       const rec = L.rec();
       const now = Date.now();
       const s = SCE.settings;
+      const id = L.cur.id;
       if (L.won() && now < Date.parse(L.cur.claimEndedAt)) {
-        if (!rec.won) await L.patch({ won: true });
-        if (s.lotteryAutoClaim && (rec.claimTries || 0) < 3) {
-          SCE.toast('You won the giveaway. Claiming the prize…', 'good');
-          await L.claim(false);
+        if (!rec.won) await L.patch({ won: true }, id);
+        const tries = rec.claimTries || 0;
+        if (s.lotteryAutoClaim) {
+          // one try, then again on the next checks (every minute, and on the site's own pushes)
+          if (tries < LOT_MAX_CLAIM && now - (rec.claimAt || 0) > 15e3) {
+            if (!tries) lotToast(`You won giveaway #${id}. Claiming the prize…`, 'good');
+            await L.claim(false);
+          }
+        } else if (!rec.wonNotified) {
+          await L.patch({ wonNotified: true }, id);
+          toBg({ type: 'lotteryNotify', kind: 'won', id: String(id) });
+          announce(id, 'won', `You won giveaway #${id}. Claim the prize in the Giveaway tab.`, 'good');
         }
-      } else if (s.lotteryAutoEnter && L.entered === false && !rec.enterTried &&
-                 now < Date.parse(L.cur.applyEndedAt)) {
-        SCE.toast(`Entering giveaway #${L.cur.id} for you…`);
-        await L.enter(false);
+      } else if (s.lotteryAutoEnter && L.entered === false && now < Date.parse(L.cur.applyEndedAt)) {
+        // A failed try is not the end: it is repeated, spaced out, up to the limit.
+        // (It used to be tried once per giveaway, by whoever got there first.)
+        const tries = rec.enterTries || 0;
+        if (tries < LOT_MAX_ENTER && now - (rec.enterAt || 0) >= (tries ? Math.min(tries, 4) * 50e3 : 0)) await L.enter(false);
       }
     } finally { deciding = false; }
   }
 
-  let drawTimer = 0;
+  let drawTimer = 0, beatAt = 0;
   function onLottery(data) {
     const changedId = !L.cur || String(L.cur.id) !== String(data.id);
     if (changedId) { L.entered = null; L.flags = null; }
+    // tell the background this tab is alive and looking, so it lets us go first
+    if (Date.now() - beatAt > 30e3) { beatAt = Date.now(); SCE.storage.set('lotteryTab', { at: beatAt }); }
     L.cur = {
       id: data.id, applyEndedAt: data.applyEndedAt, claimEndedAt: data.claimEndedAt,
       status: data.status, winnerIds: data.winnerIds || [],
@@ -8245,21 +10659,40 @@
     decide();
   }
 
-  function onLotteryResult(r) {
+  async function onLotteryResult(r) {
+    const id = String(r.lotteryId);
+    const isCur = !!L.cur && String(L.cur.id) === id;
+    const err = r.error || `HTTP ${r.status}`;
+    const manual = L.manual;
+    L.manual = false;
     if (r.action === 'claim') {
       if (r.ok) {
-        L.patch({ claimed: true, won: true });
-        SCE.toast('Giveaway prize claimed.', 'good');
+        await L.patch({ claimed: true, won: true, claimErr: '', by: 'tab' }, id);
+        announce(id, 'claimed', `You won giveaway #${id}. The prize was claimed for you.`, 'good');
+        toBg({ type: 'lotteryNotify', kind: 'claimed', id });
+        lotLog(`#${id}: won, prize claimed (open tab)`);
       } else {
-        SCE.toast(`Could not claim the giveaway prize (${r.error || r.status}). Open the Giveaway tab to retry.`, 'bad');
+        const rec = L.store[id] || {};
+        const first = !rec.wonNotified;
+        await L.patch({ claimErr: err, wonNotified: true }, id);
+        lotLog(`#${id}: won; claiming failed, try ${rec.claimTries || 1} of ${LOT_MAX_CLAIM} (${err})`, true);
+        if (first) toBg({ type: 'lotteryNotify', kind: 'claimFailed', id, error: err });
+        if (first || manual) lotToast(`Could not claim the prize of giveaway #${id} (${err}). It is tried again every minute; the Giveaway tab has a Claim button.`, 'bad');
       }
     } else if (r.action === 'enter') {
       if (r.ok) {
-        L.entered = true; L.flags = { isWinner: !!r.isWinner, claimed: !!r.claimed };
-        L.patch({ entered: true }); SCE.toast('You are in the giveaway.', 'good');
+        if (isCur) { L.entered = true; L.flags = { isWinner: !!r.isWinner, claimed: !!r.claimed }; }
+        await L.patch({ entered: true, enterErr: '', by: 'tab' }, id);
+        announce(id, 'entered', `Entered giveaway #${id}`, 'good');
+        lotLog(`Entered giveaway #${id} (open tab)`);
         if (r.isWinner) decide();
+      } else {
+        const rec = L.store[id] || {};
+        const tries = rec.enterTries || 1;
+        await L.patch({ enterErr: err }, id);
+        lotLog(`#${id}: entering failed, try ${tries} of ${LOT_MAX_ENTER} (${err})`, true);
+        if (tries === 1 || manual) lotToast(`Could not enter giveaway #${id} (${err}). It is tried again shortly.`, 'bad');
       }
-      else SCE.toast(`Could not enter the giveaway (${r.error || r.status}).`, 'bad');
     }
     SCE.emit('lottery');
   }
@@ -8491,6 +10924,7 @@
     if (!SCE.settings.dmAlerts || !d || !NOTIF_PEOPLE.test(d.type || '')) return;
     const who = d.name || SCE.inbox.nameOf(d.userId) || 'Someone';
     const kind = /knight/i.test(d.type) ? 'made you a knight'
+      : /friendshipAccepted/i.test(d.type) ? 'accepted your friend request'
       : /friend/i.test(d.type) ? 'wants to be friends'
       : /fan|subscri/i.test(d.type) ? 'joined your fan club'
       : 'followed you';
@@ -8710,6 +11144,7 @@
         SCE.emit('catalog');
         break;
       case 'notifsRead': // this tab cleared the bell: tell the others
+        if (SCE.settings.syncNotifsAcrossTabs === false) break;
         SCE.storage.set('notifsReadAt', { at: Date.now(), from: tabId, count: 0 });
         break;
       case 'inboxResult':
@@ -8743,6 +11178,12 @@
         break;
       case 'lotteryChanged':
         L.poll();
+        break;
+      case 'lotteryError': // a giveaway call of ours was refused: into the status log
+        if (data && data.text) lotLog(data.text, true);
+        break;
+      case 'lotteryAuth': // what the background needs to carry on with no tab open
+        if (data && data.meId && data.auth) SCE.storage.set('lotteryAuth', Object.assign({}, data, { at: Date.now(), src: 'tab' }));
         break;
       case 'lotteryResult':
         onLotteryResult(data);
@@ -8937,9 +11378,17 @@
     SCE.notifTypes = (await SCE.storage.get('notifTypes')) || [];
     SCE.genders = (await SCE.storage.get('genders')) || [];
     if (Object.keys(verdicts).length) pushAdsOnly();
-    // another tab cleared the bell: clear it here too, without a reload
-    SCE.on('notifsRead', v => { if (v && v.from !== tabId) SCE.toPage('notifsCleared', { count: v.count || 0 }); });
+    // another tab read or cleared the bell: this one asks the server what is
+    // still unread and brings its own count down to that, without a reload.
+    // Nothing is taken out of the panel here — read is not deleted.
+    SCE.on('notifsRead', v => {
+      if (!v || v.from === tabId || SCE.settings.syncNotifsAcrossTabs === false) return;
+      SCE.toPage('notifsCleared', { count: v.count || 0 });
+    });
     SCE.on('lotteryStore', s => { L.store = s; SCE.emit('lottery'); });
+    SCE.on('lotteryEvent', onLotteryEvent);
+    // something the background did while no tab was looking (kept for 15 minutes)
+    onLotteryEvent(await SCE.storage.get('lotteryEvent'));
     ready = true;
     for (const msg of backlog.splice(0)) {
       try { handle(msg.type, msg.data); } catch (e) { console.error('[SCE]', e); }
@@ -8997,6 +11446,11 @@ const ext = globalThis.browser || globalThis.chrome;
 // addresses unless the server opts in, and older StreaMonitor builds do not.
 // The session token travels as ?token= (StreaMonitor accepts it there), and the
 // body is JSON text sent as text/plain, which the server parses all the same.
+// LAN hosts are not in host_permissions, so every call is a real cross-origin
+// request and the browser adds `Origin: chrome-extension://<id>` (moz-extension://
+// in Firefox). StreaMonitor's extension sign-in (POST /api/auth/extension, see
+// streamon.js) relies on that header, so nothing here may be routed through a
+// page or a proxy that would replace it.
 // The userscript build (tools/build-userscript.js) swaps in a GM_xmlhttpRequest-based fetch here.
 const netFetch = (...a) => (globalThis.__sceNetFetch || fetch)(...a);
 async function smFetch({ url, method = 'GET', token, body, timeout = 8000 }) {
@@ -9078,6 +11532,10 @@ async function smScan({ bases = [], ports = [5000] }) {
   };
   const fixed = targets.filter(t => !subnets.some(s => t.includes(`://${s}.`)));
   await probeAll(fixed);
+  // this machine answers under both of its names: keep one
+  for (let i = found.length - 1; i >= 0; i--) {
+    if (found[i].base.includes('://localhost:') && found.some(f => f.base === found[i].base.replace('://localhost:', '://127.0.0.1:'))) found.splice(i, 1);
+  }
   let probed = fixed.length;
   const swept = [];
   for (const s of subnets) {
@@ -9115,7 +11573,10 @@ ext.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === 'smFetch') { smFetch(msg).then(sendResponse); return true; }
   if (msg.type === 'smProbe') { smProbe(msg.base).then(sendResponse); return true; }
   if (msg.type === 'smScan') { smScan(msg).then(sendResponse); return true; }
-  if (msg.type === 'lotteryTick') { lotteryTick().then(() => readStore('bgLottery')).then(r => sendResponse(r.bgLottery || null)); return true; }
+  if (msg.type === 'lotteryTick') { lotteryTick('manual').then(() => readStore('bgLottery')).then(r => sendResponse(r.bgLottery || null)); return true; }
+  // a Stripchat tab reports what its own giveaway calls did, so the status log and the notifications cover both paths
+  if (msg.type === 'lotteryLog') { lotteryLog(String(msg.text || '').slice(0, 200), !!msg.bad); return; }
+  if (msg.type === 'lotteryNotify') { lotteryNotify(msg); return; }
 });
 ext.action && ext.action.onClicked && ext.action.onClicked.addListener(() => {
   ext.tabs.create({ url: ext.runtime.getURL('finder.html') });
@@ -9123,28 +11584,81 @@ ext.action && ext.action.onClicked && ext.action.onClicked.addListener(() => {
 
 // ---------- giveaway service ----------
 // Runs on an alarm every minute while the browser is up, with no Stripchat
-// tab needed: the same calls the page makes, with the site's login cookies.
-// It stands down while a Stripchat tab is open (the page script does it there)
-// and shares the per-giveaway record in storage, so nothing is done twice.
+// tab needed: the same calls the page makes, with the site's login cookies
+// plus the account token and csrf fields. Those come from the last Stripchat
+// tab (content.js stores them in `lotteryAuth`) and are renewed here from the
+// site's config call, so the worker can be killed and restarted at any time.
+//
+// An open Stripchat tab does the same work from the page itself. Both share
+// the per-giveaway record in storage (`lottery`), stamp their attempts there
+// and leave each other a short head start, so nothing is done twice. A tab
+// that is merely open (asleep, discarded, crashed) no longer stops the worker.
+//
+// storage written here:
+//   bgLottery    { at, note, ok, auth: 'ok'|'expired'|'', authNotified, authFailAt,
+//                  giveaway: { id, applyEndedAt, claimEndedAt, status, entered, won, claimed },
+//                  log: [{ at, text, bad, n }] }      what the Giveaway tab shows
+//   lottery      id -> { id, t, entered, enterTried, enterTries, enterAt, enterErr,
+//                        won, claimTries, claimAt, claimErr, claimed, by, wonNotified }
+//   lotteryAuth  { meId, auth, csrf, fv, xcsrf, at, src }
+//   lotteryEvent { at, id, kind, text, tone, from }   open tabs show it as a toast
 const SITE = 'https://stripchat.com';
+const SITE_TABS = '*://*.stripchat.com/*';
 const LOTTERY_ALARM = 'sce-lottery';
-let bgSession = null; // { meId, csrf, auth, fv, at }
+const LOTTERY_DRAW_ALARM = 'sce-lottery-draw';
+const LOTTERY_MAX_ENTER = 6;      // attempts per giveaway, spaced out
+const LOTTERY_MAX_CLAIM = 8;      // the claim window is ten minutes: one try a minute
+const LOTTERY_TAB_FRESH = 100e3;  // a tab polled this recently: it is alive
+const LOTTERY_TAB_GRACE = 120e3;  // how long a live tab gets to enter a new giveaway first
+const LOTTERY_AUTH_RETRY = 10 * 60e3; // signed out: look again this often, not every minute
+let bgSession = null; // { meId, csrf, auth, fv, xcsrf, at, src }
 
 async function readStore(keys) { try { return await ext.storage.local.get(keys); } catch (e) { return {}; } }
 async function writeStore(obj) { try { await ext.storage.local.set(obj); } catch (e) {} }
 
 function uniq() { let s = ''; while (s.length < 16) s += Math.random().toString(36).slice(2); return s.slice(0, 16); }
 
-// login + csrf + jwt from the site's config call; release version from the page html
-async function bgLogin(force) {
-  if (bgSession && !force && Date.now() - bgSession.at < 20 * 60e3) return bgSession;
-  const r = await fetch(`${SITE}/api/front/v3/config/initial-dynamic?timezoneOffset=0&triggerRequest=sce`, { credentials: 'include', headers: { Accept: '*/*' } });
-  if (!r.ok) throw new Error(`config ${r.status}`);
+// when the account token (a JWT) runs out, in ms; 0 if it cannot be read
+function jwtExp(token) {
+  try {
+    const p = JSON.parse(atob(String(token).split('.')[1].replace(/-/g, '+').replace(/_/g, '/')));
+    return p && p.exp ? p.exp * 1000 : 0;
+  } catch (e) { return 0; }
+}
+
+function sessionStale(s, now) {
+  if (!s || !s.meId || !s.auth || !s.csrf) return true;
+  const exp = jwtExp(s.auth);
+  if (exp && exp - now < 10 * 60e3) return true;
+  const renew = s.csrf.csrfNotifyTimestamp ? Date.parse(s.csrf.csrfNotifyTimestamp) : 0;
+  if (renew && now > renew) return true;
+  return now - (s.at || 0) > 6 * 3600e3;
+}
+
+// The newer session scheme keeps its csrf value in a readable cookie and
+// repeats it in a header. Needs the "cookies" permission; without it the value
+// the last tab saw is used.
+async function csrfCookie() {
+  try {
+    if (!ext.cookies) return '';
+    const c = await ext.cookies.get({ url: SITE + '/', name: '__Secure-csrf_token' });
+    return (c && c.value) || '';
+  } catch (e) { return ''; }
+}
+
+// login + csrf + jwt from the site's config call; release version from the page html.
+// Returns null when the site says nobody is signed in; throws when it cannot be asked.
+async function bgLogin() {
+  const prev = bgSession || {};
+  const headers = { Accept: '*/*' };
+  if (prev.fv) headers['front-version'] = prev.fv;
+  const r = await fetch(`${SITE}/api/front/v3/config/initial-dynamic?requestPath=%2F&timezoneOffset=${new Date().getTimezoneOffset()}`, { credentials: 'include', headers });
+  if (!r.ok) { const e = new Error(`sign-in check refused (HTTP ${r.status})`); e.status = r.status; throw e; }
   const j = await r.json();
   const d = (j && j.initialDynamic) || j || {};
   const u = d.user;
   if (!u || u.id == null) { bgSession = null; return null; } // not logged in
-  let fv = bgSession && bgSession.fv;
+  let fv = prev.fv;
   if (!fv) {
     try {
       const html = await (await fetch(`${SITE}/`, { credentials: 'include' })).text();
@@ -9152,91 +11666,304 @@ async function bgLogin(force) {
       if (m) fv = m[1];
     } catch (e) {}
   }
-  bgSession = { meId: String(u.id), auth: d.jwtToken || '', fv: fv || '',
-    csrf: d.csrfToken ? { csrfToken: d.csrfToken, csrfTimestamp: d.csrfTimestamp, csrfNotifyTimestamp: d.csrfNotifyTimestamp } : null, at: Date.now() };
+  bgSession = { meId: String(u.id), auth: d.jwtToken || prev.auth || '', fv: fv || '', xcsrf: (await csrfCookie()) || prev.xcsrf || '',
+    csrf: d.csrfToken ? { csrfToken: d.csrfToken, csrfTimestamp: d.csrfTimestamp, csrfNotifyTimestamp: d.csrfNotifyTimestamp } : (prev.csrf || null),
+    at: Date.now(), src: 'bg', fresh: true };
+  const keep = Object.assign({}, bgSession); delete keep.fresh;
+  await writeStore({ lotteryAuth: keep });
   return bgSession;
 }
 
-async function bgApi(method, path, extra) {
-  const s = bgSession;
-  const headers = { Accept: '*/*' };
+// One call, the way the site makes it. `xs` adds the newer session headers.
+async function bgFetch(method, path, xs) {
+  const s = bgSession || {};
+  const headers = { Accept: '*/*', 'Content-Type': 'application/json' };
   if (s.fv) headers['front-version'] = s.fv;
   if (s.auth) headers.authorization = s.auth;
+  if (xs && s.xcsrf) { headers['X-Session-CSRF'] = s.xcsrf; headers['X-Session-Verify'] = '1'; }
   const opts = { method, credentials: 'include', headers };
   if (method !== 'GET') {
-    if (!s.csrf) return { ok: false, status: 0, error: 'no csrf' };
-    headers['Content-Type'] = 'application/json';
-    opts.body = JSON.stringify(Object.assign({}, extra, s.csrf, { uniq: uniq() }));
+    if (!s.csrf) return { ok: false, status: 0, error: 'no csrf token' };
+    opts.body = JSON.stringify(Object.assign({}, s.csrf, { uniq: uniq() }));
   }
-  const res = await fetch(SITE + path, opts);
-  let data = null;
-  try { data = await res.json(); } catch (e) {}
-  return { ok: res.ok, status: res.status, data, error: res.ok ? '' : (data && (data.error || data.message)) || `HTTP ${res.status}` };
-}
-
-function notify(title, message) {
-  try { ext.notifications && ext.notifications.create('sce-lottery-' + Date.now(), { type: 'basic', iconUrl: 'icon.png', title, message }); } catch (e) {}
-}
-
-async function lotteryTick() {
-  const { settings = {}, lottery = {} } = await readStore(['settings', 'lottery']);
-  const status = { at: Date.now(), note: '' };
-  const done = async note => { status.note = note; await writeStore({ bgLottery: status }); };
-  if (settings.lotteryBackground === false) return done('off');
-  if (!settings.lotteryAutoEnter && !settings.lotteryAutoClaim) return done('auto-enter and auto-claim are off');
   try {
-    const open = await ext.tabs.query({ url: '*://*.stripchat.com/*' });
-    if (open && open.length) return done('a Stripchat tab is open; it does the work');
+    const res = await fetch(SITE + path, opts);
+    let data = null;
+    try { data = await res.json(); } catch (e) {}
+    let error = '';
+    if (!res.ok) {
+      const d = data && typeof data === 'object' ? data : {};
+      error = String(d.description || d.error || d.message || '').slice(0, 100);
+      error = error ? `${error}, HTTP ${res.status}` : `HTTP ${res.status}`;
+    }
+    // the newer session scheme names its refusals here (invalid_token, revoked, stale, csrf)
+    let sessionError = '';
+    try { sessionError = (res.headers && res.headers.get('x-session-error')) || ''; } catch (e) {}
+    if (sessionError) error += ` [session: ${sessionError}]`;
+    return { ok: res.ok, status: res.status, data, error, sessionError };
+  } catch (e) {
+    return { ok: false, status: 0, data: null, error: 'network: ' + String((e && e.message) || e).slice(0, 60) };
+  }
+}
+
+const refused = r => r.status === 401 || r.status === 403;
+
+// A call that needs the account. Refused → renew what we hold, one step at a
+// time, and try again: (1) a fresh token + csrf from the config call, (2) the
+// newer session headers, (3) the site's own token refresh, then those headers.
+// `authLost` is set when the site says nobody is signed in, or all of it failed.
+async function bgAuthed(method, path) {
+  let r = await bgFetch(method, path, false);
+  if (!refused(r)) return r;
+  // A write refused with 403 while the token and csrf are recent is the site's
+  // answer about the giveaway (closed, not allowed), not a lost sign-in: the
+  // read just before it was accepted. Repeating it four ways would only spam.
+  const write = method !== 'GET';
+  if (write && r.status === 403 && !r.sessionError && bgSession && Date.now() - (bgSession.at || 0) < 10 * 60e3) return r;
+  if (!(bgSession && bgSession.fresh)) {
+    let s = null;
+    try { s = await bgLogin(); } catch (e) { r.error += `; ${e.message}`; s = bgSession; }
+    if (!s) { r.authLost = true; return r; }
+    r = await bgFetch(method, path, false);
+    if (!refused(r)) return r;
+  }
+  if (write && r.status === 403 && !r.sessionError) return r;
+  bgSession.xcsrf = (await csrfCookie()) || bgSession.xcsrf || '';
+  if (bgSession.xcsrf) {
+    r = await bgFetch(method, path, true);
+    if (!refused(r)) return r;
+    try {
+      const headers = { Accept: '*/*', 'Content-Type': 'application/json' };
+      if (bgSession.fv) headers['front-version'] = bgSession.fv;
+      const t = await fetch(SITE + '/oauth2/token', { method: 'POST', credentials: 'include', headers, body: '{}' });
+      if (t.ok) {
+        bgSession.xcsrf = (await csrfCookie()) || bgSession.xcsrf;
+        r = await bgFetch(method, path, true);
+        if (!refused(r)) return r;
+      }
+    } catch (e) {}
+  }
+  r.authLost = true;
+  return r;
+}
+
+// Browser notifications. One id per subject, so a repeat replaces instead of piling up.
+// The icon path is resolved from the extension root: the worker lives in src/,
+// and a path that does not load makes the browser drop the whole notification.
+function notify(key, title, message) {
+  try {
+    if (!ext.notifications) return;
+    const p = ext.notifications.create('sce-lottery-' + key, { type: 'basic', iconUrl: ext.runtime.getURL('icon.png'), title, message, priority: 2 });
+    if (p && p.catch) p.catch(() => {});
   } catch (e) {}
+}
+function unnotify(key) {
+  try { const p = ext.notifications && ext.notifications.clear('sce-lottery-' + key); if (p && p.catch) p.catch(() => {}); } catch (e) {}
+}
+
+// Everything that touches `bgLottery` runs one after the other.
+let lotteryQueue = Promise.resolve();
+const lotterySerial = fn => { const p = lotteryQueue.then(fn, fn); lotteryQueue = p.catch(() => {}); return p; };
+
+function pushLog(status, text, bad) {
+  const log = Array.isArray(status.log) ? status.log : (status.log = []);
+  const last = log[log.length - 1];
+  if (last && last.text === text) { last.at = Date.now(); last.n = (last.n || 1) + 1; }
+  else log.push({ at: Date.now(), text, bad: !!bad });
+  if (log.length > 30) log.splice(0, log.length - 30);
+}
+
+// a line from a tab's own giveaway calls
+function lotteryLog(text, bad) {
+  if (!text) return Promise.resolve();
+  return lotterySerial(async () => {
+    const status = (await readStore('bgLottery')).bgLottery || { at: 0, note: '' };
+    pushLog(status, text, bad);
+    await writeStore({ bgLottery: status });
+  });
+}
+
+// a tab claimed (or failed to claim) a prize: the browser notification is ours to show
+function lotteryNotify(msg) {
+  const id = String(msg.id || '');
+  if (msg.kind === 'claimed') notify('won-' + id, `You won giveaway #${id}`, 'The prize was claimed for you.');
+  else if (msg.kind === 'claimFailed') notify('won-' + id, `You won giveaway #${id}`, `The prize could not be claimed (${String(msg.error || 'unknown error').slice(0, 80)}). Claim it on Stripchat before the window closes.`);
+  else if (msg.kind === 'won') notify('won-' + id, `You won giveaway #${id}`, 'Claim the prize on Stripchat before the window closes.');
+}
+
+// read-modify-write one giveaway's record, so a tab's own writes are never lost
+async function patchLottery(id, fields) {
+  const lottery = (await readStore('lottery')).lottery || {};
+  lottery[id] = Object.assign({ id, t: Date.now(), claimTries: 0 }, lottery[id], fields);
+  for (const old of Object.keys(lottery).sort((a, b) => Number(b) - Number(a)).slice(20)) delete lottery[old];
+  await writeStore({ lottery });
+  return lottery[id];
+}
+
+const hhmm = iso => { const d = new Date(iso); return isNaN(d) ? '' : `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`; };
+
+function lotteryTick(reason) { return lotterySerial(() => lotteryRun(reason)); }
+
+async function lotteryRun(reason) {
+  const now = Date.now();
+  const st = await readStore(['settings', 'lotteryAuth', 'bgLottery', 'lotteryTab']);
+  const settings = st.settings || {};
+  const prev = st.bgLottery || {};
+  const status = { at: now, note: '', ok: true, auth: prev.auth || '', authNotified: !!prev.authNotified, authFailAt: prev.authFailAt || 0,
+    giveaway: prev.giveaway, log: Array.isArray(prev.log) ? prev.log.slice(-30) : [] };
+  const done = async (note, bad) => {
+    status.note = note; status.ok = !bad;
+    if (bad) pushLog(status, note, true);
+    await writeStore({ bgLottery: status });
+    return status;
+  };
+  const say = (id, kind, text, tone) => { pushLog(status, text, tone === 'bad'); return writeStore({ lotteryEvent: { at: Date.now(), id, kind, text, tone: tone || '', from: 'bg' } }); };
+  const authLost = why => {
+    status.auth = 'expired'; status.authFailAt = now;
+    if (!status.authNotified) {
+      status.authNotified = true;
+      notify('auth', 'SC Enhancer: giveaways are paused', 'Your Stripchat sign-in ran out. Open stripchat.com once and the extension carries on entering giveaways.');
+    }
+    return done(`${why}: open Stripchat once to sign in again`, true);
+  };
+  const autoEnter = settings.lotteryAutoEnter !== false, autoClaim = settings.lotteryAutoClaim !== false;
+  if (settings.lotteryBackground === false) return done('off');
+  if (!autoEnter && !autoClaim) return done('auto-enter and auto-claim are off');
+
+  // what a tab stored since we last looked wins over what we hold
+  const stored = st.lotteryAuth;
+  if (stored && stored.meId && (!bgSession || (stored.at || 0) > (bgSession.at || 0))) bgSession = Object.assign({}, stored);
+  if (bgSession) bgSession.fresh = false; // "renewed during this run", see bgAuthed
+  const tabJustSignedIn = !!(stored && stored.src === 'tab' && now - (stored.at || 0) < 10 * 60e3);
+  if (status.auth === 'expired' && reason !== 'manual' && now - status.authFailAt < LOTTERY_AUTH_RETRY && !(stored && (stored.at || 0) > status.authFailAt)) {
+    status.note = prev.note || 'signed out: open Stripchat once to sign in again'; status.ok = false;
+    await writeStore({ bgLottery: status });
+    return status;
+  }
   try {
-    let s = await bgLogin(false);
-    if (!s) return done('not signed in to the site');
-    let cur = await bgApi('GET', '/api/front/v2/lottery');
-    if (cur.status === 401) { s = await bgLogin(true); if (!s) return done('not signed in to the site'); cur = await bgApi('GET', '/api/front/v2/lottery'); }
-    if (!cur.ok || !cur.data || cur.data.id == null) return done(`no giveaway (${cur.status})`);
+    if (sessionStale(bgSession, now)) {
+      const had = bgSession;
+      let s = null;
+      try { s = await bgLogin(); }
+      catch (e) {
+        if (e.status === 401 || e.status === 403) return authLost(e.message);
+        if (!had || !had.meId || !had.auth) return done(`${e.message || e}`.slice(0, 120), true);
+        bgSession = had; s = had; // the site could not be asked: carry on with what we hold
+      }
+      if (!s) return authLost(tabJustSignedIn ? 'a tab is signed in, but the site does not see the sign-in from the extension (its cookies are not sent to the background)' : 'not signed in to Stripchat');
+    }
+    const meId = String(bgSession.meId);
+    const cur = await bgFetch('GET', '/api/front/v2/lottery', false);
+    if (cur.status === 404 || (cur.ok && (!cur.data || cur.data.id == null))) return done('no giveaway is running right now');
+    if (!cur.ok) return done(`could not read the giveaway (${cur.error})`, true);
     const g = cur.data;
     const id = String(g.id);
-    const rec = Object.assign({ id, t: Date.now(), claimTries: 0 }, lottery[id]);
-    const now = Date.now();
-    const entry = await bgApi('GET', `/api/front/v2/lottery/${id}/users/${s.meId}`);
-    const u = entry.ok && entry.data && entry.data.user;
+    const applyEnd = Date.parse(g.applyEndedAt), claimEnd = Date.parse(g.claimEndedAt);
+    // look again right after the draw, without waiting for the next minute
+    try { if (ext.alarms && applyEnd > now && applyEnd - now < 6 * 3600e3) ext.alarms.create(LOTTERY_DRAW_ALARM, { when: applyEnd + 8000 }); } catch (e) {}
+
+    const entry = await bgAuthed('GET', `/api/front/v2/lottery/${id}/users/${meId}`);
+    let rec = await patchLottery(id, {});
+    status.giveaway = { id, applyEndedAt: g.applyEndedAt, claimEndedAt: g.claimEndedAt, status: g.status, entered: rec.entered, won: rec.won, claimed: rec.claimed };
+    if (entry.authLost) return authLost(`#${id}: the site refused the account (${entry.error})`);
+    if (!entry.ok) return done(`#${id}: could not read your entry (${entry.error})`, true);
+    status.auth = 'ok'; status.authFailAt = 0;
+    if (status.authNotified) { status.authNotified = false; unnotify('auth'); }
+
+    const u = entry.data && entry.data.user;
     const entered = !!u;
-    const won = !!(u && u.isWinner) || (Array.isArray(g.winnerIds) && g.winnerIds.map(String).includes(s.meId));
+    const won = !!(u && u.isWinner) || (Array.isArray(g.winnerIds) && g.winnerIds.map(String).includes(meId));
     const claimed = !!(u && u.isClaimedPrize);
-    if (entered) rec.entered = true;
-    if (won) rec.won = true;
-    if (claimed) rec.claimed = true;
-    let note = entered ? `#${id}: entered` : `#${id}: not entered`;
-    if (won && !claimed && now < Date.parse(g.claimEndedAt) && settings.lotteryAutoClaim && (rec.claimTries || 0) < 3) {
-      rec.claimTries = (rec.claimTries || 0) + 1;
-      const c = await bgApi('PUT', `/api/front/v2/lottery/users/${s.meId}/prize`);
-      if (c.ok) { rec.claimed = true; note = `#${id}: won and claimed`; notify('SC Enhancer: giveaway won', 'The prize was claimed for you.'); }
-      else note = `#${id}: won, claim failed (${c.error})`;
-    } else if (!entered && settings.lotteryAutoEnter && !rec.enterTried && now < Date.parse(g.applyEndedAt)) {
-      rec.enterTried = true;
-      const e = await bgApi('POST', `/api/front/v2/lottery/${id}/users/${s.meId}`);
-      if (e.ok) { rec.entered = true; note = `#${id}: entered just now`; if (e.data && e.data.user && e.data.user.isWinner) { rec.won = true; note += ', and won'; } }
-      else note = `#${id}: entering failed (${e.error})`;
-    } else if (won && claimed) note = `#${id}: won, prize claimed`;
-    lottery[id] = rec;
-    for (const old of Object.keys(lottery).sort((a, b) => Number(b) - Number(a)).slice(20)) delete lottery[old];
-    await writeStore({ lottery });
-    status.giveaway = { id, applyEndedAt: g.applyEndedAt, claimEndedAt: g.claimEndedAt, entered: rec.entered, won: rec.won, claimed: rec.claimed };
-    return done(note);
+    const seen = {};
+    if (entered && !rec.entered) seen.entered = true;
+    if (won && !rec.won) seen.won = true;
+    if (claimed && !rec.claimed) seen.claimed = true;
+    if (Object.keys(seen).length) rec = await patchLottery(id, seen);
+    const tabAlive = now - ((st.lotteryTab && st.lotteryTab.at) || 0) < LOTTERY_TAB_FRESH;
+    const drawn = g.status === 'finished' || now >= applyEnd;
+    let note = entered ? (drawn ? `#${id}: drawn, not a winner this time` : `#${id}: entered, draw at ${hhmm(g.applyEndedAt)}`)
+      : (drawn ? `#${id}: closed, was not entered` : `#${id}: not entered`);
+    let bad = false;
+
+    if (won && (claimed || rec.claimed)) note = `#${id}: won, prize claimed`;
+    else if (won) {
+      const tries = rec.claimTries || 0;
+      if (!autoClaim) {
+        note = `#${id}: won; claim it before ${hhmm(g.claimEndedAt)} (auto-claim is off)`;
+        if (!rec.wonNotified) { await patchLottery(id, { wonNotified: true }); lotteryNotify({ kind: 'won', id }); await say(id, 'won', `You won giveaway #${id}. Claim the prize before ${hhmm(g.claimEndedAt)}.`, 'good'); }
+      } else if (!(now < claimEnd)) { note = `#${id}: won, but the claim window closed${rec.claimErr ? ` (${rec.claimErr})` : ''}`; bad = true; }
+      else if (tries >= LOTTERY_MAX_CLAIM) { note = `#${id}: won; claiming failed ${tries} times (${rec.claimErr || 'unknown error'})`; bad = true; }
+      else if (now - (rec.claimAt || 0) < 15e3) note = `#${id}: won; the prize is being claimed`;
+      else {
+        await patchLottery(id, { won: true, claimTries: tries + 1, claimAt: now });
+        const c = await bgAuthed('PUT', `/api/front/v2/lottery/users/${meId}/prize`);
+        if (c.ok) {
+          rec = await patchLottery(id, { claimed: true, claimErr: '', by: rec.by || 'bg' });
+          note = `#${id}: won, prize claimed`;
+          lotteryNotify({ kind: 'claimed', id });
+          await say(id, 'claimed', `You won giveaway #${id}. The prize was claimed for you.`, 'good');
+        } else {
+          rec = await patchLottery(id, { claimErr: c.error });
+          note = `#${id}: won; claiming failed, try ${tries + 1} of ${LOTTERY_MAX_CLAIM} (${c.error})`; bad = true;
+          if (!rec.wonNotified) {
+            await patchLottery(id, { wonNotified: true });
+            lotteryNotify({ kind: 'claimFailed', id, error: c.error });
+            await say(id, 'claimFailed', `You won giveaway #${id}, but the prize could not be claimed (${c.error}). Trying again.`, 'bad');
+          }
+        }
+      }
+    } else if (!entered && !drawn && autoEnter) {
+      const tries = rec.enterTries || 0;
+      if (tabAlive && !tries && now - (rec.t || now) < LOTTERY_TAB_GRACE) note = `#${id}: not entered yet; the open Stripchat tab goes first`;
+      else if (tries >= LOTTERY_MAX_ENTER) { note = `#${id}: entering failed ${tries} times (${rec.enterErr || 'unknown error'})`; bad = true; }
+      else if (now - (rec.enterAt || 0) < Math.min(tries, 4) * 50e3) note = rec.enterErr ? `#${id}: entering failed (${rec.enterErr}); next try shortly` : `#${id}: being entered right now`;
+      else {
+        await patchLottery(id, { enterTried: true, enterTries: tries + 1, enterAt: now });
+        const e = await bgAuthed('POST', `/api/front/v2/lottery/${id}/users/${meId}`);
+        if (e.ok) {
+          rec = await patchLottery(id, { entered: true, enterErr: '', by: 'bg' });
+          note = `#${id}: entered just now, draw at ${hhmm(g.applyEndedAt)}`;
+          await say(id, 'entered', `Entered giveaway #${id}`, 'good');
+        } else {
+          rec = await patchLottery(id, { enterErr: e.error });
+          note = `#${id}: entering failed, try ${tries + 1} of ${LOTTERY_MAX_ENTER} (${e.error})`; bad = true;
+        }
+      }
+    }
+    status.giveaway.entered = rec.entered; status.giveaway.won = rec.won; status.giveaway.claimed = rec.claimed;
+    return done(note, bad);
   } catch (e) {
-    bgSession = null;
-    return done(`error: ${String(e.message || e).slice(0, 80)}`);
+    return done(`error: ${String((e && e.message) || e).slice(0, 100)}`, true);
   }
 }
 
-function scheduleLottery() {
-  try { ext.alarms && ext.alarms.create(LOTTERY_ALARM, { periodInMinutes: 1, delayInMinutes: 0.2 }); } catch (e) {}
+// MV3 stops the worker after ~30 s idle; the alarm starts it again. It is
+// created only when missing, so waking up does not push the next run back.
+async function scheduleLottery() {
+  try {
+    if (!ext.alarms) return;
+    let have = null;
+    try { have = await ext.alarms.get(LOTTERY_ALARM); } catch (e) {}
+    if (!have || have.periodInMinutes !== 1) ext.alarms.create(LOTTERY_ALARM, { periodInMinutes: 1, delayInMinutes: 0.5 });
+  } catch (e) {}
 }
 if (ext.alarms) {
-  ext.alarms.onAlarm.addListener(a => { if (a.name === LOTTERY_ALARM) lotteryTick(); });
-  ext.runtime.onInstalled.addListener(scheduleLottery);
-  ext.runtime.onStartup.addListener(scheduleLottery);
+  ext.alarms.onAlarm.addListener(a => { if (a.name === LOTTERY_ALARM || a.name === LOTTERY_DRAW_ALARM) lotteryTick(a.name); });
+  ext.runtime.onInstalled.addListener(() => { scheduleLottery(); lotteryTick('installed'); });
+  ext.runtime.onStartup.addListener(() => { scheduleLottery(); lotteryTick('startup'); });
   scheduleLottery();
 }
+// a click on one of our notifications opens the site (or shows the tab that is already there)
+try {
+  ext.notifications && ext.notifications.onClicked && ext.notifications.onClicked.addListener(async nid => {
+    if (!String(nid).startsWith('sce-lottery-')) return;
+    try {
+      const tabs = await ext.tabs.query({ url: SITE_TABS });
+      if (tabs && tabs[0]) { await ext.tabs.update(tabs[0].id, { active: true }); if (ext.windows && tabs[0].windowId != null) ext.windows.update(tabs[0].windowId, { focused: true }); }
+      else await ext.tabs.create({ url: SITE + '/' });
+      ext.notifications.clear(nid);
+    } catch (e) {}
+  });
+} catch (e) {}
 
 })();
