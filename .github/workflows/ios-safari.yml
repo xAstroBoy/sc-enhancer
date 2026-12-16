@@ -65,3 +65,37 @@ jobs:
           name: SC-Enhancer-unsigned-ipa-${{ matrix.runner }}
           path: /tmp/ipa/SC-Enhancer-unsigned.ipa
           retention-days: 14
+
+  # Artifacts always download as a .zip, so the IPA itself is published as a
+  # release asset: v<manifest version>, replaced on every build of that version.
+  release:
+    needs: build
+    # one runner pool succeeding is enough
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: SC-Enhancer-unsigned-ipa-*
+          path: /tmp/art
+
+      - name: Publish the IPA as a release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          IPA=$(find /tmp/art -name "*.ipa" | sort | head -1)
+          if [ -z "$IPA" ]; then echo "no runner produced an IPA"; exit 1; fi
+          VERSION=$(python3 -c 'import json; print(json.load(open("extension/manifest.safari.json"))["version"])')
+          TAG="v$VERSION"
+          cp "$IPA" "SC-Enhancer-$VERSION-unsigned.ipa"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "SC-Enhancer-$VERSION-unsigned.ipa" --clobber
+          else
+            gh release create "$TAG" "SC-Enhancer-$VERSION-unsigned.ipa" --target "$GITHUB_SHA" \
+              --title "SC Enhancer $VERSION" \
+              --notes "Unsigned iOS build (Safari web extension). Sign and install it with Sideloadly using a free Apple ID; see extension/IPHONE.md."
+          fi
